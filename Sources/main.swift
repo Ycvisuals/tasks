@@ -369,42 +369,40 @@ struct CompactBoard: View {
             card(id,snapshot:snapshot)
         }
         else {
+            let tabs=group.kind == "stack" && !group.columnIDs.contains("tasks")
             VStack(spacing:5) {
-                HStack(spacing:4) {
-                    Image(systemName:group.kind == "stack" ? "square.3.layers.3d":"rectangle.split.1x2")
-                    Text("\(group.kind == "stack" ? "ערימה" : "זו מעל זו") · \(group.columnIDs.count)")
-                    Spacer()
-                    Image(systemName:"line.3.horizontal")
-                }.boardFont(8.5,weight:.medium).foregroundStyle(.secondary)
-                    .padding(.horizontal,7).frame(height:15).contentShape(Rectangle())
-                    .onDrag { provider("group:"+group.id) }
-                    .help("גרירת העמודה המקובצת")
-                    .contextMenu {
-                        Button(group.kind == "stack" ? "הצגת כולם זה מעל זה":"הפיכה לערימה") {
-                            layout.update { value in
-                                if let index = value.groups.firstIndex(where: { $0.id == group.id }) { value.groups[index].kind = group.kind == "stack" ? "vertical":"stack" }
+                HStack(spacing:5) {
+                    if tabs {
+                        ScrollView(.horizontal) {
+                            HStack(spacing:4) {
+                                ForEach(group.columnIDs,id:\.self) { id in
+                                    Button {
+                                        layout.update { value in if let index = value.groups.firstIndex(where:{ $0.id == group.id }) { value.groups[index].activeColumnID = id } }
+                                    } label: {
+                                        Text(snapshot.columns.first(where:{ $0.id == id }).map { edits.columnTitle($0,revision:snapshot.revision) } ?? id)
+                                            .boardFont(9,weight:.medium).lineLimit(1)
+                                            .padding(.horizontal,6).padding(.vertical,4)
+                                            .background(Color.white.opacity(group.activeColumnID == id ? 0.12:0.025),in:Capsule())
+                                    }.buttonStyle(.plain).onDrag { provider(id) }
+                                }
+                            }.frame(maxWidth:.infinity,alignment:.leading)
+                        }.scrollIndicators(.hidden).frame(height:23)
+                    } else { Spacer(minLength:0) }
+                    Image(systemName:"line.3.horizontal").boardFont(9,weight:.medium).foregroundStyle(.secondary)
+                        .frame(width:24,height:23).contentShape(Rectangle())
+                        .onDrag { provider("group:"+group.id) }
+                        .help("גרירת הקבוצה").accessibilityLabel("גרירת הקבוצה")
+                        .contextMenu {
+                            Button(tabs ? "הצגת כולם זה מעל זה":"מעבר בין נושאים") {
+                                layout.update { value in
+                                    if let index=value.groups.firstIndex(where:{ $0.id == group.id }) { value.groups[index].kind = tabs ? "vertical":"stack" }
+                                }
                             }
+                            Button("פירוק לחלוניות נפרדות") { for id in group.columnIDs { layout.update { $0.move(id,before:nil) } } }
                         }
-                        Button("פירוק לעמודות נפרדות") { for id in group.columnIDs { layout.update { $0.move(id,before:nil) } } }
-                    }
-                if group.kind == "stack", !group.columnIDs.contains("tasks") {
-                    ScrollView(.horizontal) {
-                        HStack(spacing:4) {
-                            ForEach(group.columnIDs,id:\.self) { id in
-                                Button {
-                                    layout.update { value in if let index = value.groups.firstIndex(where: { $0.id == group.id }) { value.groups[index].activeColumnID = id } }
-                                } label: {
-                                    Text(snapshot.columns.first(where: { $0.id == id }).map { edits.columnTitle($0,revision:snapshot.revision) } ?? id).boardFont(9,weight:.medium).lineLimit(1)
-                                        .padding(.horizontal,6).padding(.vertical,4)
-                                        .background(Color.white.opacity(group.activeColumnID == id ? 0.12:0.025),in:Capsule())
-                                }.buttonStyle(.plain).onDrag { provider(id) }
-                            }
-                        }
-                    }.scrollIndicators(.hidden).frame(height:23)
-                    card(group.activeColumnID ?? group.columnIDs[0],snapshot:snapshot)
-                } else {
-                    ForEach(group.columnIDs,id:\.self) { id in card(id,snapshot:snapshot,compressed:true) }
                 }
+                if tabs { card(group.activeColumnID ?? group.columnIDs[0],snapshot:snapshot) }
+                else { ForEach(group.columnIDs,id:\.self) { id in card(id,snapshot:snapshot,compressed:true) } }
             }
         }
     }
@@ -446,40 +444,36 @@ struct CompactBoard: View {
         if store.now.timeIntervalSince(snapshot.checkedAt) > 3600 { return "העדכון האחרון לפני יותר משעה" }
         return snapshot.syncMode == "scheduled" ? "עדכון כל 15 דק׳ כשהמק זמין":"עדכון מקומי"
     }
-    @ViewBuilder var iconRail: some View {
-        VStack(spacing:5) {
+    var toolbar: some View {
+        HStack(spacing:5) {
             ToolButton(symbol:layout.model.pinned ? "pin.fill":"pin",help:"הצמדה מעל חלונות",active:layout.model.pinned) { delegate?.togglePin() }
             ToolButton(symbol:"rectangle.righthalf.inset.filled",help:"הצמדה לימין",active:false) { delegate?.placeInCorner() }
             ToolButton(symbol:"minus",help:"הסתרת הלוח",active:false) { delegate?.window.orderOut(nil) }
-        }.frame(width:30).padding(.top,2).occupiedRegion()
+        }.occupiedRegion().frame(maxWidth:.infinity,alignment:.leading)
     }
     var body: some View {
         GeometryReader { proxy in
             ScrollView(.vertical) {
-                // One scroll surface covers the news, task cards, and the full right-hand rail.
-                HStack(alignment:.top,spacing:7) {
-                    VStack(spacing:8) {
-                        if let snapshot = store.snapshot {
-                            newsCard
-                            ForEach(layout.model.groups) { group in
-                                InsertionTarget { moveBefore(group.id) }.frame(height:8)
-                                groupView(group,snapshot:snapshot).frame(maxWidth:.infinity).occupiedRegion()
-                            }
-                            InsertionTarget { moveBefore(nil) }.frame(height:8)
-                            HStack(spacing:4) {
-                                Image(systemName:store.error == nil ? "clock":"exclamationmark.triangle").boardFont(8)
-                                Text(compactSync).boardFont(8.5).lineLimit(1)
-                                Spacer(minLength:2)
-                                Text(dateText(snapshot.updatedAt)).boardFont(8.5).lineLimit(1)
-                            }.foregroundStyle(.secondary).padding(.horizontal,7).help(snapshot.syncNote)
-                        } else {
-                            Text(store.error ?? "ממתינה לעדכון").boardFont(11).frame(maxWidth:.infinity)
+                // The toolbar is part of the same scroll surface as the cards.
+                VStack(spacing:8) {
+                    toolbar
+                    if let snapshot = store.snapshot {
+                        newsCard
+                        ForEach(layout.model.groups) { group in
+                            InsertionTarget { moveBefore(group.id) }.frame(height:8)
+                            groupView(group,snapshot:snapshot).frame(maxWidth:.infinity).occupiedRegion()
                         }
-                    }.frame(maxWidth:.infinity,alignment:.topTrailing)
-                        .environment(\.layoutDirection,.rightToLeft)
-                    iconRail.environment(\.layoutDirection,.rightToLeft)
-                }.frame(maxWidth:.infinity,minHeight:max(1,proxy.size.height-16),alignment:.topLeading)
-                    .padding(8).environment(\.layoutDirection,.leftToRight)
+                        InsertionTarget { moveBefore(nil) }.frame(height:8)
+                        HStack(spacing:4) {
+                            Image(systemName:store.error == nil ? "clock":"exclamationmark.triangle").boardFont(8)
+                            Text(compactSync).boardFont(8.5).lineLimit(1)
+                            Spacer(minLength:2)
+                            Text(dateText(snapshot.updatedAt)).boardFont(8.5).lineLimit(1)
+                        }.foregroundStyle(.secondary).padding(.horizontal,7).help(snapshot.syncNote)
+                    } else {
+                        Text(store.error ?? "ממתינה לעדכון").boardFont(11).frame(maxWidth:.infinity)
+                    }
+                }.frame(maxWidth:.infinity,minHeight:max(1,proxy.size.height-16),alignment:.topLeading).padding(8)
             }.scrollIndicators(.visible).environment(\.boardScale,1.0)
         }
         .background {
@@ -496,7 +490,7 @@ struct CompactBoard: View {
         .onReceive(store.$snapshot) { value in if let value { layout.reconcile(value.columns.map(\.id)) } }
         .confirmationDialog("איך לסדר את הנושאים?",isPresented:$showDropChoice,titleVisibility:.visible) {
             Button("הזזה לפני העמודה") { finish("move") }
-            Button("ערימה עם מעבר בין נושאים") { finish("stack") }
+            Button("מעבר בין נושאים") { finish("stack") }
             Button("שתיים זו מעל זו") { finish("vertical") }
             Button("ביטול",role:.cancel) { dragging = nil; dropTarget = nil }
         }
@@ -596,7 +590,7 @@ struct CompactBoard: View {
         editorWindow=nil
     }
     func applyLimits() {
-        window.aspectRatio = .zero
+        window.resizeIncrements = NSSize(width:1,height:1)
         window.minSize = NSSize(width:260,height:220)
         window.maxSize = NSSize(width:5000,height:5000)
     }

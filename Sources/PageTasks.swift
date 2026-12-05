@@ -92,30 +92,19 @@ struct PageTasksCard: View {
         let draft=EditDraft(row:TaskLine(id:"title",section:"current",text:list.title,url:nil),isNew:false,revision:snapshot.revision,baseText:base,target:"pageList",listID:list.id,pageHash:snapshot.taskPage?.hash)
         return { text in edits.saveDraft(draft,columnID:"tasks",text:text) }
     }
-    func columnTitleSaver()->((String)->Bool) {
-        let draft=EditDraft(row:TaskLine(id:"title",section:"current",text:edits.columnTitle(column,revision:snapshot.revision),url:nil),isNew:false,revision:snapshot.revision,baseText:titleConflict ? column.title:nil,target:"columnTitle")
-        return { text in edits.saveDraft(draft,columnID:"tasks",text:text) }
-    }
-    var titleConflict:Bool { edits.pending(target:"columnTitle",revision:snapshot.revision).last(where:{ $0.columnID=="tasks" }).map { edits.isConflict($0.id) } ?? false }
     var listConflict:Bool { edits.pending(target:"pageList",revision:snapshot.revision).last(where:{ $0.listID==selected?.id }).map { edits.isConflict($0.id) } ?? false }
     var body:some View {
         VStack(alignment:.leading,spacing:7) {
-            HStack(spacing:5) {
-                Image(systemName:"checklist").boardFont(11,weight:.medium).foregroundStyle(mint)
-                InlineEditableText(text:edits.columnTitle(column,revision:snapshot.revision),size:12,weight:.semibold,lineLimit:1,conflict:titleConflict,save:columnTitleSaver())
-                Spacer(minLength:1)
-                PaneFoldButton(title:selected?.title ?? "משימות",folded:folded) {
-                    layout.update { $0.togglePane("list:"+listID) }
-                }
-            }.contentShape(Rectangle()).onDrag(draggable)
             if let list=selected {
-                if !folded { Divider().opacity(0.6) }
-                HStack(spacing:4) {
-                    InlineEditableText(text:list.title,size:10,weight:.semibold,lineLimit:1,pending:edits.pending(target:"pageList",revision:snapshot.revision).contains(where:{ $0.listID==list.id }),conflict:listConflict,save:listTitleSaver())
+                HStack(spacing:5) {
+                    Image(systemName:"checklist").boardFont(11,weight:.medium).foregroundStyle(mint)
+                    InlineEditableText(text:list.title,size:12,weight:.semibold,lineLimit:1,pending:edits.pending(target:"pageList",revision:snapshot.revision).contains(where:{ $0.listID==list.id }),conflict:listConflict,save:listTitleSaver())
                     Spacer(minLength:0)
                     Text("\(list.items.filter { $0.checkable != false && !$0.completed }.count)").boardFont(9).foregroundStyle(.secondary).help("משימות פתוחות")
-                }
+                    PaneFoldButton(title:list.title,folded:folded) { layout.update { $0.togglePane("list:"+listID) } }
+                }.contentShape(Rectangle()).onDrag(draggable)
                 if !folded {
+                Divider().opacity(0.6)
                 if let id=newTaskID {
                     InlineEditableText(text:"",startEditing:true,onCancel:{ newTaskID=nil },save:taskSaver(PageTask(id:id,text:"",completed:false),isNew:true)).id(id)
                 }
@@ -165,7 +154,7 @@ struct PageTasksCard: View {
             } else { Text("לא נמצאה רשימת משימות").boardFont(10);Spacer() }
         }.padding(9)
             .frame(maxWidth:.infinity)
-            .frame(height:folded ? 58:expandedPaneHeight,alignment:.topLeading).clipped()
+            .frame(height:folded ? 39:expandedPaneHeight,alignment:.topLeading).clipped()
             .background(Color.white.opacity(0.035),in:RoundedRectangle(cornerRadius:12))
             .overlay(RoundedRectangle(cornerRadius:12).stroke(Color.white.opacity(0.065),lineWidth:0.5))
             .contextMenu { Button("הוצאה לעמודה נפרדת",action:detach) }
