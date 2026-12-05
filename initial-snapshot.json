@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "updatedAt": "2026-01-02T12:00:00Z",
+  "checkedAt": "2026-01-02T12:00:00Z",
+  "syncMode": "manual",
+  "syncNote": "דוגמה מקומית בלבד",
+  "columns": [
+    {
+      "id": "crm",
+      "title": "CRM",
+      "symbol": "person.2",
+      "status": "active",
+      "summary": "נתוני הדגמה בלבד",
+      "current": [
+        "הוכנה רשומת הדגמה"
+      ],
+      "next": [
+        "הצעד הבא לדוגמה"
+      ],
+      "sourceLabel": "הדגמה",
+      "sourceURL": "https://example.org/",
+      "verifiedAt": "2026-01-02T12:00:00Z",
+      "items": [
+        {
+          "id": "crm-current",
+          "section": "current",
+          "text": "הוכנה רשומת הדגמה"
+        },
+        {
+          "id": "crm-next",
+          "section": "next",
+          "text": "הצעד הבא לדוגמה"
+        }
+      ],
+      "stages": [
+        {
+          "id": "demo",
+          "title": "שלב לדוגמה",
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": "whatsapp",
+      "title": "WhatsApp",
+      "symbol": "bubble.left.and.bubble.right",
+      "status": "active",
+      "summary": "נתוני הדגמה בלבד",
+      "current": [
+        "עודכנה הדוגמה"
+      ],
+      "next": [
+        "הצעד הבא לדוגמה"
+      ],
+      "sourceLabel": "הדגמה",
+      "sourceURL": "https://example.org/",
+      "verifiedAt": "2026-01-02T12:00:00Z",
+      "items": [
+        {
+          "id": "whatsapp-current",
+          "section": "current",
+          "text": "עודכנה הדוגמה"
+        },
+        {
+          "id": "whatsapp-next",
+          "section": "next",
+          "text": "הצעד הבא לדוגמה"
+        }
+      ],
+      "stages": [
+        {
+          "id": "demo",
+          "title": "שלב לדוגמה",
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": "tasks",
+      "title": "משימות",
+      "symbol": "checklist",
+      "status": "active",
+      "summary": "נתוני הדגמה בלבד",
+      "current": [
+        "משימה לדוגמה"
+      ],
+      "next": [
+        "הצעד הבא לדוגמה"
+      ],
+      "sourceLabel": "הדגמה",
+      "sourceURL": "https://example.org/",
+      "verifiedAt": "2026-01-02T12:00:00Z",
+      "items": [
+        {
+          "id": "tasks-current",
+          "section": "current",
+          "text": "משימה לדוגמה"
+        },
+        {
+          "id": "tasks-next",
+          "section": "next",
+          "text": "הצעד הבא לדוגמה"
+        }
+      ],
+      "stages": [
+        {
+          "id": "demo",
+          "title": "שלב לדוגמה",
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "taskLists": [
+    {
+      "id": "demo-0",
+      "title": "משרד",
+      "items": [
+        {
+          "id": "demo-row-0",
+          "text": "משימה לדוגמה",
+          "completed": false
+        }
+      ]
+    },
+    {
+      "id": "demo-1",
+      "title": "אישי",
+      "items": [
+        {
+          "id": "demo-row-1",
+          "text": "משימה לדוגמה",
+          "completed": false
+        }
+      ]
+    },
+    {
+      "id": "demo-2",
+      "title": "סידורים",
+      "items": [
+        {
+          "id": "demo-row-2",
+          "text": "משימה לדוגמה",
+          "completed": false
+        }
+      ]
+    },
+    {
+      "id": "demo-3",
+      "title": "אוטומציות",
+      "items": [
+        {
+          "id": "demo-row-3",
+          "text": "משימה לדוגמה",
+          "completed": false
+        }
+      ]
+    }
+  ],
+  "taskPage": {
+    "pageID": "page_demo",
+    "blockID": "00000000-0000-4000-8000-000000000001",
+    "hash": "abcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcd",
+    "checkedAt": "2026-01-02T12:00:00Z"
+  }
+}
