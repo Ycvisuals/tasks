@@ -26,7 +26,6 @@ MARKDOWN = (
 FIXTURE={'content':{'page_id':s.PAGE_ID,'blocks':[{'id':s.BLOCK_ID,'kind':'markdown',
           'hash':s.digest(MARKDOWN),'markdown':MARKDOWN}]}}
 
-
 class PageSyncTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.root=pathlib.Path(self.tmp.name)
@@ -77,6 +76,152 @@ class PageSyncTests(unittest.TestCase):
         self.commit(plan)
         self.assertEqual(self.snapshot()['taskLists'][0]['items'][0]['text'],e['text'])
         self.assertEqual(self.snapshot()['taskLists'][0]['items'][0]['id'],e['rowID'])
+    def test_nested_add_keeps_parent_siblings_and_existing_branch_ids(self):
+        before=self.snapshot()['taskLists']
+        parent=before[1]['items'][0]
+        child=self.edit('add',list_index=1,parentID=parent['id'],text='New subtask')
+        grand=self.edit('add',list_index=1,parentID=child['rowID'],text='New grandchild')
+        with self.assertRaisesRegex(ValueError,'predecessors'):
+            self.prepare(grand)
+        planned=self.prepare(child,grand)
+        self.assertEqual([x['status'] for x in planned['results']],['applied','applied'])
+        self.commit(planned)
+        after=self.snapshot()['taskLists']
+        remaining=[r for r in after[1]['items'] if r['id'] not in {child['rowID'],grand['rowID']}]
+        self.assertEqual(remaining,before[1]['items'])
+        rows={r['id']:r for r in after[1]['items']}
+        self.assertEqual(rows[child['rowID']]['parentID'],parent['id'])
+        self.assertEqual(rows[grand['rowID']]['parentID'],child['rowID'])
+
+    def test_nested_add_to_leaf_and_new_toplevel_in_same_batch(self):
+        parent=self.edit('add',text='Parent')
+        child=self.edit('add',parentID=parent['rowID'],text='Child')
+        result=self.prepare(parent,child)
+        self.commit(result)
+        added=self.snapshot()['taskLists'][0]['items'][-2:]
+        self.assertEqual([r['id'] for r in added],[parent['rowID'],child['rowID']])
+        self.assertEqual(added[1]['parentID'],added[0]['id'])
+
+    def test_nested_add_refuses_missing_parent(self):
+        task=self.edit('add',parentID=str(uuid.uuid4()),text='Do not make this a root task')
+        result=self.prepare(task)
+        self.assertIsNone(result['operation'])
+        self.assertEqual(result['results'][0]['status'],'conflict')
+
+    def test_insert_root_and_nested_siblings_after_complete_branches(self):
+        before=self.snapshot()['taskLists'][1]['items']
+        parent, first_child=before[:2]
+        first_following_root=next(i for i,row in enumerate(before[1:],1) if 'parentID' not in row)
+        grandchild=self.edit('add',list_index=1,parentID=first_child['id'],text='Grandchild')
+        child=self.edit('add',list_index=1,parentID=parent['id'],afterID=first_child['id'],text='Child sibling')
+        root=self.edit('add',list_index=1,afterID=parent['id'],text='Root sibling')
+        next_root=self.edit('add',list_index=1,afterID=root['rowID'],text='Next root sibling')
+        with self.assertRaisesRegex(ValueError,'predecessors'):
+            self.prepare(next_root)
+        self.commit(self.prepare(grandchild,child,root,next_root))
+        rows=self.snapshot()['taskLists'][1]['items']
+        self.assertEqual([r['id'] for r in rows],
+                         [r['id'] for r in before[:2]]+[grandchild['rowID'],child['rowID']]+
+                         [r['id'] for r in before[2:first_following_root]]+[root['rowID'],next_root['rowID']]+
+                         [r['id'] for r in before[first_following_root:]])
+        self.assertEqual(rows[3]['parentID'],parent['id'])
+        self.assertNotIn('parentID', rows[first_following_root+2])
+
+    def test_sibling_add_refuses_anchor_at_wrong_depth(self):
+        child=self.snapshot()['taskLists'][1]['items'][1]
+        task=self.edit('add',list_index=1,afterID=child['id'])
+        result=self.prepare(task)
+        self.assertIsNone(result['operation'])
+        self.assertEqual(result['results'][0]['status'],'conflict')
+
+    def test_multiline_task_round_trip_preserves_link_escapes_and_identity(self):
+        before=self.snapshot()['taskLists'][0]['items'][0]
+        link='<a href="https://example.org/task">First<br />line</a>'
+        source=self.readback(self.source['markdown'].replace(before['text'],link,1))
+        self.run_import(source)
+        text='שורה ראשונה\n\nKeep | & <br>'
+        edited=self.edit(text=text)
+        added=self.edit('add',afterID=edited['rowID'],text='Another\nמשימה')
+        result=self.prepare(edited,added,read=source)
+        self.assertEqual(len(result['operation']['markdown'].split('\n')),3)
+        self.assertIn('<a href="https://example.org/task">שורה ראשונה<br><br>Keep &#124; &amp; &lt;br&gt;</a>',
+                      result['operation']['markdown'])
+        self.commit(result)
+        rows=self.snapshot()['taskLists'][0]['items']
+        self.assertEqual([r['id'] for r in rows[:2]],[edited['rowID'],added['rowID']])
+        self.assertEqual([r['text'] for r in rows[:2]],[text,added['text']])
+        self.assertEqual(rows[0]['url'],'https://example.org/task')
+
+    def test_delete_one_checkbox_preserves_other_ids_and_readback(self):
+        before=self.snapshot()['taskLists']
+        task=before[0]['items'][1]
+        result=self.prepare(self.edit('delete',row_index=1,text=task['text'],baseCompleted=False))
+        self.assertEqual(result['results'][0]['status'],'applied')
+        self.commit(result)
+        after=self.snapshot()['taskLists']
+        self.assertEqual(after[0]['items'],before[0]['items'][:1]+before[0]['items'][2:])
+        self.assertEqual(before[1:],after[1:])
+
+    def undo_delete(self, deletion):
+        keys=('listID','rowID','baseText','text','baseCompleted','basePageHash')
+        return self.edit('undoDelete', undoDeleteID=deletion['id'], **{key:deletion[key] for key in keys})
+
+    def test_undo_cancels_delete_even_if_worker_selected_only_the_original(self):
+        before=self.snapshot()['taskLists']
+        deletion=self.edit('delete',text=before[0]['items'][0]['text'],baseCompleted=False)
+        undo=self.undo_delete(deletion)
+        result=self.prepare(deletion)
+        self.assertIsNone(result['operation'])
+        self.assertEqual({r['editID']:r['status'] for r in result['results']},{deletion['id']:'applied',undo['id']:'applied'})
+        self.commit(result)
+        self.assertEqual(self.snapshot()['taskLists'],before)
+
+    def test_undo_after_commit_recovers_original_nested_link_and_order(self):
+        raw=self.source['markdown'].replace('<p>Demo child B</p>',
+            '<p><a href="https://example.org/flight">Linked nested task</a></p>',1)
+        self.run_import(self.readback(raw))
+        before=self.snapshot()['taskLists']
+        index=next(i for i,row in enumerate(before[1]['items']) if row['text']=='Linked nested task')
+        task=before[1]['items'][index]
+        deletion=self.edit('delete',list_index=1,row_index=index,text=task['text'],baseCompleted=False,basePageHash=s.digest(raw))
+        removed=self.prepare(deletion,read=self.readback(raw))
+        removed_markdown=removed['operation']['markdown']
+        self.commit(removed)
+        undo=self.undo_delete(deletion)
+        restored=self.prepare(undo,read=self.readback(removed_markdown))
+        self.assertEqual(restored['operation']['expected_hash'],s.digest(removed_markdown))
+        self.assertEqual(restored['operation']['markdown'],raw)
+        self.commit(restored)
+        self.assertEqual(self.snapshot()['taskLists'],before)
+
+    def test_undo_preserves_remote_edits_in_the_deleted_tasks_list(self):
+        task=self.snapshot()['taskLists'][0]['items'][0]
+        deletion=self.edit('delete',text=task['text'],baseCompleted=False)
+        removed=self.prepare(deletion)
+        raw=removed['operation']['markdown'].replace('Office task C','Updated independently',1)
+        self.commit(removed)
+        undo=self.undo_delete(deletion)
+        result=self.prepare(undo,read=self.readback(raw))
+        self.assertIsNone(result['operation'])
+        self.assertEqual(result['results'][0]['status'],'conflict')
+
+    def test_delete_refuses_concurrent_page_change(self):
+        task=self.snapshot()['taskLists'][0]['items'][0]
+        e=self.edit('delete',text=task['text'],baseCompleted=False)
+        remote=self.source['markdown'].replace('Office task C','Updated concurrently',1)
+        result=self.prepare(e,read=self.readback(remote))
+        self.assertIsNone(result['operation'])
+        self.assertEqual(result['results'][0]['status'],'conflict')
+
+    def test_delete_refuses_parent_with_children(self):
+        raw=self.source['markdown'].replace('<li><p>Demo project','<li data-checked="false"><p>Demo project',1)
+        self.run_import(self.readback(raw))
+        task=self.snapshot()['taskLists'][1]['items'][0]
+        e=self.edit('delete',list_index=1,text=task['text'],baseCompleted=False,basePageHash=s.digest(raw))
+        result=self.prepare(e,read=self.readback(raw))
+        self.assertIsNone(result['operation'])
+        self.assertIn('subtasks',result['results'][0]['note'])
+
     def test_rename_and_checkbox(self):
         a=self.edit('rename'); b=self.edit('setCompleted')
         plan=self.prepare(a,b); self.commit(plan)

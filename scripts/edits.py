@@ -37,7 +37,8 @@ def read_outbox(root):
             for name in required:
                 if not isinstance(e.get(name),str) or not e[name].strip(): raise ValueError('missing '+name)
             if target in ('pageList','columnTitle') and op!='rename': raise ValueError('title edit requires rename')
-            if target=='pageTask' and op not in ('replace','add','setCompleted'): raise ValueError('invalid task operation')
+            if target=='pageTask' and op not in ('replace','add','setCompleted','makeCheckable','delete','undoDelete'): raise ValueError('invalid task operation')
+            if op in ('delete','undoDelete') and type(e.get('baseCompleted')) is not bool: raise ValueError('delete/undo requires original completion')
             if op=='setCompleted':
                 if type(e.get('completed')) is not bool or type(e.get('baseCompleted')) is not bool: raise ValueError('checkbox values must be booleans')
             else:
@@ -47,6 +48,11 @@ def read_outbox(root):
                     if e.get('baseText') is not None: raise ValueError('add requires null baseText')
                     try: uuid.UUID(e['rowID'])
                     except (ValueError,TypeError,AttributeError): raise ValueError('new row requires UUID')
+            for reference in ('parentID','afterID'):
+                if e.get(reference) is None: continue
+                if target!='pageTask' or op!='add' or e[reference]==e['rowID']: raise ValueError('invalid placement for new task')
+                try: uuid.UUID(e[reference])
+                except (ValueError,TypeError,AttributeError): raise ValueError('invalid '+reference)
             if target.startswith('page'):
                 value=e.get('basePageHash')
                 if not isinstance(value,str) or len(value)!=64 or any(c not in '0123456789abcdef' for c in value): raise ValueError('basePageHash required')
@@ -58,7 +64,19 @@ def read_outbox(root):
         if e['operation']=='add' and e.get('baseText') is not None: raise ValueError('add requires null baseText')
         if type(e.get('baseSnapshotRevision')) is not int or e['baseSnapshotRevision']<1: raise ValueError('invalid base revision')
         publish.timestamp(e.get('createdAt'))
-    return sorted(data['edits'],key=lambda e:e['sequence'])
+    ordered=sorted(data['edits'],key=lambda e:e['sequence'])
+    by_id={e['id']:e for e in ordered}
+    reversed_deletes=set()
+    for e in ordered:
+        if e.get('operation')!='undoDelete': continue
+        delete_id=e.get('undoDeleteID')
+        original=by_id.get(delete_id) if isinstance(delete_id,str) else None
+        fields=('target','listID','rowID','baseText','baseCompleted','basePageHash')
+        if (not original or original['operation']!='delete' or original['sequence']>=e['sequence']
+            or delete_id in reversed_deletes or any(original.get(k)!=e.get(k) for k in fields)):
+            raise ValueError('undo must reference a unique earlier deletion of the same task')
+        reversed_deletes.add(delete_id)
+    return ordered
 
 def read_acks(root):
     data=read_json(root/'edit-acknowledgements.json',{'schemaVersion':1,'acknowledgements':[]})
@@ -91,9 +109,11 @@ def list_pending(root=ROOT):
             if edit and ack['status']=='applied' and ack['snapshotRevision']<=revision:
                 key=edit_key(edit)
                 applied.setdefault(key,[]).append((edit['sequence'],ack['snapshotRevision']))
+        dismissals=read_json(root/'dismissed-notices.json',{'schemaVersion':1,'editIDs':[]})
+        dismissed=set(dismissals['editIDs']) if dismissals.get('schemaVersion')==1 and isinstance(dismissals.get('editIDs'),list) else set()
         conflicts=[]
         for ack in acks:
-            if ack['status']!='conflict': continue
+            if ack['status']!='conflict' or ack['editID'] in dismissed: continue
             edit=by_id.get(ack['editID'])
             # Hide only a proven, later same-row resolution already published.
             # The immutable edit and acknowledgement history stays intact.

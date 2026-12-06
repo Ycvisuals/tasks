@@ -1,0 +1,89 @@
+import Foundation
+import Combine
+
+struct LocalDraft: Codable, Identifiable {
+    let id: String
+    let columnID: String
+    let context: EditDraft
+    var text: String
+
+    var key: [String] { [columnID, context.target ?? "", context.listID ?? "", context.row.id] }
+}
+
+@MainActor final class DraftStore: ObservableObject {
+    @Published private(set) var available: [LocalDraft] = []
+    @Published private(set) var writeFailed = false
+    private var stored: [LocalDraft] = []
+    private var active: [String: [String]] = [:]
+    private var canWrite = true
+    let url: URL
+
+    init(url: URL, submitted: Set<String>) {
+        self.url = url
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            stored = try editDecoder().decode([LocalDraft].self, from: Data(contentsOf: url))
+            stored.removeAll { submitted.contains($0.id) }
+            refresh()
+        } catch {
+            canWrite = false
+            writeFailed = true
+        }
+    }
+
+    func begin(_ context: EditDraft, columnID: String) -> LocalDraft? {
+        let new = LocalDraft(id: UUID().uuidString, columnID: columnID, context: context, text: context.row.text)
+        guard !active.values.contains(new.key) else { return nil }
+        let session = stored.last(where: { $0.key == new.key }) ?? new
+        return activate(session) ? session : nil
+    }
+
+    func activate(_ session: LocalDraft) -> Bool {
+        guard !active.values.contains(session.key) || active[session.id] != nil else { return false }
+        active[session.id] = session.key
+        refresh()
+        return true
+    }
+
+    func update(_ session: LocalDraft, text: String) {
+        var next = stored.filter { $0.id != session.id }
+        if text != session.context.row.text && !(session.context.isNew && text.isEmpty) {
+            var draft = session
+            draft.text = text
+            next.append(draft)
+        } else if next.count == stored.count {
+            return
+        }
+        persist(next)
+    }
+
+    func release(_ session: LocalDraft, discard: Bool) {
+        active[session.id] = nil
+        if discard && stored.contains(where: { $0.id == session.id }) {
+            persist(stored.filter { $0.id != session.id })
+        } else {
+            refresh()
+        }
+    }
+
+    private func persist(_ next: [LocalDraft]) {
+        stored = next
+        if canWrite {
+            do {
+                try editEncoder().encode(next).write(to: url, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                writeFailed = false
+            } catch {
+                writeFailed = true
+            }
+        }
+        refresh()
+    }
+
+    private func refresh() {
+        let visible = stored.filter { active[$0.id] == nil }.reversed()
+        if available.map(\.id) != visible.map(\.id) || available.map(\.text) != visible.map(\.text) {
+            available = Array(visible)
+        }
+    }
+}

@@ -11,15 +11,18 @@ PAGE_ID=os.environ.get('DOT_PROGRESS_PAGE_ID', 'page_demo')
 BLOCK_ID=os.environ.get('DOT_PROGRESS_BLOCK_ID', '00000000-0000-4000-8000-000000000001')
 STATE='page-sync-state.json'
 JOURNAL='page-sync-transaction.json'
+LINE_BREAK=re.compile(r'<br\s*/?>',re.IGNORECASE)
 
 def digest(text): return hashlib.sha256(text.encode()).hexdigest()
 def identifier(seed): return str(uuid.uuid5(uuid.NAMESPACE_URL,PAGE_ID+'/'+BLOCK_ID+'/'+seed))
 def load(path): return json.loads(pathlib.Path(path).read_text())
-def text_value(value,limit=2000):
-    if not isinstance(value,str) or not value.strip() or len(value)>limit or '\n' in value or '\r' in value or any(ord(c)<32 for c in value): raise ValueError('nonempty single-line text required')
+def text_value(value,limit=2000,multiline=False):
+    if not isinstance(value,str) or not value.strip() or len(value)>limit or any(ord(c)<32 and not (multiline and c=='\n') for c in value):
+        raise ValueError('invalid or empty text')
     return value
 
-def escape(value): return html.escape(text_value(value),quote=False).replace('|','&#124;')
+def escape(value,multiline=False):
+    return html.escape(text_value(value,multiline=multiline),quote=False).replace('|','&#124;').replace('\n','<br>')
 
 def source_read(value):
     if 'structuredContent' in value: value=value['structuredContent']
@@ -55,13 +58,16 @@ class Fragment(HTMLParser):
         node.update(innerEnd=self.pos(),end=end)
 
 def plain(raw): return html.unescape(re.sub('<[^>]*>','',raw)).strip()
-def editable_span(raw,start,end):
+def task_plain(raw): return plain(LINE_BREAK.sub('\n',raw))
+def editable_span(raw,start,end,multiline=False):
     value=raw[start:end]
     # Retain wrappers/links when the label has a single text run. Complex rich
     # text remains readable/checkable but requires editing on the Page itself.
     matches=[m for m in re.finditer(r'[^<>]+|<[^>]*>',value) if not m.group().startswith('<') and html.unescape(m.group()).strip()]
-    if len(matches)!=1: return None
-    m=matches[0]; return [start+m.start(),start+m.end()]
+    if not matches: return None
+    left,right=matches[0].start(),matches[-1].end()
+    if len(matches)>1 and (not multiline or '<' in LINE_BREAK.sub('',value[left:right])): return None
+    return [start+left,start+right]
 
 def cells(line,offset):
     if not line.startswith('|') or not line.rstrip('\n').endswith('|'): raise ValueError('unsupported table row')
@@ -73,10 +79,10 @@ def cells(line,offset):
     return result
 
 def parse_table(markdown,previous=None,trust_positions=False):
-    lines=markdown.splitlines(keepends=True)
+    lines=markdown.removesuffix('\n').split('\n')
     if len(lines)!=3: raise ValueError('only the observed single-body-row table is supported; preserve unsupported content')
-    headers=cells(lines[0],0); body=cells(lines[2],len(lines[0])+len(lines[1]))
-    separators=cells(lines[1],len(lines[0]))
+    headers=cells(lines[0],0); body=cells(lines[2],len(lines[0])+len(lines[1])+2)
+    separators=cells(lines[1],len(lines[0])+1)
     if len(headers)!=4 or len(body)!=4 or len(separators)!=4 or not all(re.fullmatch(':?-+:?',c['raw'].replace(' ','')) for c in separators): raise ValueError('expected exactly four task-list cells')
     old=(previous or {}).get('lists',[]); lists=[]; used=set()
     for index,(header,cell) in enumerate(zip(headers,body)):
@@ -95,13 +101,23 @@ def parse_table(markdown,previous=None,trust_positions=False):
         for row_index,node in enumerate(nodes):
             paragraphs=[p for p in frag.nodes if p['tag']=='p' and p['parent'] is node]
             if len(paragraphs)!=1: raise ValueError('task requires exactly one direct label paragraph')
-            p=paragraphs[0]; label=plain(markdown[p['innerStart']:p['innerEnd']]); text_value(label)
+            p=paragraphs[0]; label=task_plain(markdown[p['innerStart']:p['innerEnd']]); text_value(label,multiline=True)
             checked=node['attrs'].get('data-checked'); checkable=checked is not None
             if checked not in (None,'true','false'): raise ValueError('invalid checkbox')
             ancestor=node['parent']
             while ancestor is not None and ancestor['tag']!='li': ancestor=ancestor['parent']
             parent_index=node_indices.get(id(ancestor)) if ancestor is not None else None
-            row={'text':label,'completed':checked=='true','checkable':checkable,'parentIndex':parent_index,'labelSpan':editable_span(markdown,p['innerStart'],p['innerEnd']),'startTagSpan':[node['start'],node['innerStart']]}
+            row={'text':label,'completed':checked=='true','checkable':checkable,'parentIndex':parent_index,'labelSpan':editable_span(markdown,p['innerStart'],p['innerEnd'],multiline=True),'startTagSpan':[node['start'],node['innerStart']]}
+            row['deleteSpan']=[node['start'],node['end']]
+            children=[n for n in frag.nodes if n['parent'] is node and n['tag'] in ('ul','ol')]
+            if not children: row['childInsert']=[node['innerEnd'],True]
+            elif len(children)==1 and children[0]['tag']=='ul': row['childInsert']=[children[0]['innerEnd'],False]
+            container=node['parent']
+            if container and container['tag'] in ('ul','ol'):
+                row['siblingInsert']=node['end']
+            if container and container['tag'] in ('ul','ol') and not any(n is not node and n['parent'] is container for n in frag.nodes):
+                if not markdown[container['innerStart']:node['start']].strip() and not markdown[node['end']:container['innerEnd']].strip():
+                    row['deleteSpan']=[container['start'],container['end']]
             links=[n['attrs'].get('href') for n in frag.nodes if n['tag']=='a' and p['innerStart']<=n['start']<p['innerEnd']]
             if len(links)==1:
                 try: row['url']=publish.safe_url(links[0])
@@ -110,7 +126,7 @@ def parse_table(markdown,previous=None,trust_positions=False):
             if prior and (trust_positions or prior.get('cellRaw')==cell['raw']) and row_index<len(former): row_id=former[row_index]['id']
             else:
                 matches=[r for r in former if r['text']==label and r.get('checkable',True)==checkable]
-                occurrences=sum(1 for n in nodes if any(q['tag']=='p' and q['parent'] is n and plain(markdown[q['innerStart']:q['innerEnd']])==label for q in frag.nodes))
+                occurrences=sum(1 for n in nodes if any(q['tag']=='p' and q['parent'] is n and task_plain(markdown[q['innerStart']:q['innerEnd']])==label for q in frag.nodes))
                 row_id=matches[0]['id'] if len(matches)==1 and occurrences==1 else identifier('row/'+list_id+'/'+str(row_index)+'/'+digest(markdown)+'/'+label)
             row['id']=row_id; rows.append(row)
         for row in rows:
@@ -124,14 +140,18 @@ def public_lists(model):
 def key(edit): return (edit.get('target'),edit.get('listID'),edit.get('rowID') if edit.get('target')=='pageTask' else None)
 def patch(raw,span,replacement): return raw[:span[0]]+replacement+raw[span[1]:]
 
-def plan(source,previous,selected):
+def plan(source,previous,selected,cancelled=(),restore=None):
     raw=source['markdown']; model=parse_table(raw,previous); results=[]; failed=set()
+    restoration=restore or {}
+    deleted={}
     for e in selected:
         target=key(e); status='conflict'; note='Target no longer maps unambiguously.'
         column=next((c for c in model['lists'] if c['id']==e['listID']),None)
         row=next((r for r in column['items'] if r['id']==e.get('rowID')),None) if column else None
-        replacement=None; span=None; new_row=None
-        if target in failed: note='An earlier edit to this target conflicted.'
+        replacement=None; span=None; new_row=None; expected_parent=e.get('parentID')
+        if e['id'] in cancelled:
+            status='applied'; note='Deletion cancelled before a Page write.'
+        elif target in failed: note='An earlier edit to this target conflicted.'
         elif column:
             op=e['operation']
             if e['target']=='pageList':
@@ -141,17 +161,71 @@ def plan(source,previous,selected):
                 else: replacement=escape(e['text']); span=column['titleSpan']
             elif op=='add':
                 if row: note='Row ID already exists; reconcile the original transaction.'
-                elif e.get('parentID'): note='Nested additions require editing on the Page.'
                 elif len(column['items'])>=100: note='List already contains 100 rows.'
                 else:
-                    span=[column['cellSpan'][1]]*2
-                    replacement='<ul data-spread="true"><li data-checked="false"><p>'+escape(e['text'])+'</p></li></ul>'
-                    new_row=e['rowID']
+                    parent_id=e.get('parentID'); after_id=e.get('afterID')
+                    parent=next((r for r in column['items'] if r['id']==parent_id),None) if parent_id else None
+                    anchor=next((r for r in column['items'] if r['id']==after_id),None) if after_id else None
+                    if after_id and not (anchor and anchor.get('parentID')==parent_id and 'siblingInsert' in anchor):
+                        note='Previous sibling moved or is unavailable; task kept locally.'
+                    elif not after_id and parent_id and not (parent and parent.get('childInsert')):
+                        note='Parent task missing or its sublist cannot be extended safely.'
+                    else:
+                        if anchor: where,needs_list=anchor['siblingInsert'],False
+                        elif parent: where,needs_list=parent['childInsert']
+                        else: where,needs_list=column['cellSpan'][1],True
+                        span=[where,where]
+                        item='<li data-checked="false"><p>'+escape(e['text'],multiline=True)+'</p></li>'
+                        replacement='<ul data-spread="true">'+item+'</ul>' if needs_list else item
+                        new_row=e['rowID']
+            elif row and op=='delete':
+                if source['hash']!=e['basePageHash']: note='The Page changed; confirm deletion again after sync.'
+                elif not row['checkable'] or row['text']!=e['baseText'] or row['completed']!=e['baseCompleted']:
+                    note='The original task changed; nothing deleted.'
+                elif any(child.get('parentID')==row['id'] for child in column['items']):
+                    note='Task has subtasks; nothing deleted.'
+                else:
+                    span=row['deleteSpan']; replacement=''
+                    relative=[v-column['cellSpan'][0] for v in span]
+                    if 0<=relative[0]<relative[1]<=len(column['cellRaw']):
+                        deleted[e['id']]={'cellHash':digest(patch(column['cellRaw'],relative,'')),
+                                          'offset':relative[0],'fragment':raw[span[0]:span[1]],
+                                          'parentID':row.get('parentID'),'url':row.get('url')}
+            elif op=='undoDelete':
+                previous_delete=restoration.get(e['id'])
+                if not previous_delete: note='The verified fragment for this deletion is unavailable.'
+                elif row: note='The original task ID is already present; no duplicate was inserted.'
+                elif digest(column['cellRaw'])!=previous_delete['cellHash']:
+                    note='This list changed after deletion; the original position cannot be verified.'
+                else:
+                    offset=previous_delete['offset']
+                    if type(offset) is not int or not 0<=offset<=len(column['cellRaw']):
+                        raise ValueError('invalid restoration offset')
+                    where=column['cellSpan'][0]+offset
+                    span=[where,where]; replacement=previous_delete['fragment']; new_row=e['rowID']
+                    expected_parent=previous_delete['parentID']
             elif row and op=='replace':
                 if row['text']==e['text']: status='applied'; note='Text already matches.'
                 elif row['text']!=e['baseText']: note='Text changed on the Page.'
                 elif row['labelSpan'] is None: note='Rich text requires editing on the Page.'
-                else: span=row['labelSpan']; replacement=escape(e['text'])
+                else: span=row['labelSpan']; replacement=escape(e['text'],multiline=True)
+            elif row and op=='makeCheckable':
+                if row['checkable'] and row['text']==e['text']:
+                    status='applied'; note='Already a task with the requested text.'
+                elif row['checkable'] or row['text']!=e['baseText']:
+                    note='Source row changed; no conversion applied.'
+                elif row['labelSpan'] is None and row['text']!=e['text']:
+                    note='Rich label requires direct editing on the Page.'
+                else:
+                    start,end=row['startTagSpan']; tag=raw[start:end]
+                    if not re.fullmatch(r'<li(?:\s[^>]*)?>',tag,re.IGNORECASE) or re.search(r'(?i)\bdata-checked\s*=',tag):
+                        raise ValueError('unsupported non-checkbox row')
+                    tag=tag[:-1]+' data-checked="false">'
+                    if row['text']==e['text']:
+                        span=[start,end]; replacement=tag
+                    else:
+                        labelStart,labelEnd=row['labelSpan']
+                        span=[start,labelEnd]; replacement=tag+raw[end:labelStart]+escape(e['text'],multiline=True)
             elif row and op=='setCompleted':
                 if not row['checkable']: note='This is a context heading, not a checkbox.'
                 elif row['completed']==e['completed']: status='applied'; note='Checkbox already matches.'
@@ -162,12 +236,23 @@ def plan(source,previous,selected):
                     if replacement==tag: raise ValueError('unsupported checkbox attribute formatting')
         if replacement is not None:
             index=model['lists'].index(column); raw=patch(raw,span,replacement)
+            if e['operation']=='delete':
+                column['items'].remove(row)  # Align remaining IDs with their existing logical rows.
+            if new_row:
+                slot=sum(r['startTagSpan'][0]<span[0] for r in column['items'])
+                column['items'].insert(slot,{'id':new_row})
             model=parse_table(raw,model,trust_positions=True)
-            if new_row: model['lists'][index]['items'][-1]['id']=new_row
+            if new_row:
+                inserted=model['lists'][index]['items'][slot]
+                if inserted.get('parentID')!=expected_parent:
+                    raise ValueError('task insertion produced unexpected parent')
+                if e['operation']=='undoDelete' and not (inserted['checkable'] and inserted['text']==e['baseText']
+                    and inserted['completed']==e['baseCompleted'] and inserted.get('url')==previous_delete.get('url')):
+                    raise ValueError('restored task does not match the verified deletion')
             status='applied'; note='Merged against current canonical Page.'
         if status=='conflict': failed.add(target)
         results.append({'editID':e['id'],'status':status,'note':note})
-    return {'source':source,'intendedMarkdown':raw,'intendedHash':digest(raw),'model':model,'results':results}
+    return {'source':source,'intendedMarkdown':raw,'intendedHash':digest(raw),'model':model,'results':results,'deletedTasks':deleted}
 
 def prepare(page_read,edit_ids,expected,root=publish.ROOT):
     root=pathlib.Path(root); source=source_read(page_read)
@@ -176,17 +261,34 @@ def prepare(page_read,edit_ids,expected,root=publish.ROOT):
         if old and old.get('phase')!='finalized': raise ValueError('unfinished transaction exists: verify/finalize or explicitly abandon a confirmed uncommitted transaction')
         snapshot=load(root/'status.json')
         if snapshot['revision']!=expected: raise ValueError('snapshot revision conflict')
-        outbox=edits.read_outbox(root); by_id={e['id']:e for e in outbox}; ack=edits.read_acks(root); done={a['editID'] for a in ack['acknowledgements']}
+        outbox=edits.read_outbox(root); by_id={e['id']:e for e in outbox}; ack=edits.read_acks(root)
+        acknowledgements={a['editID']:a for a in ack['acknowledgements']}
+        done=set(acknowledgements)
         if len(set(edit_ids))!=len(edit_ids) or set(edit_ids)-set(by_id): raise ValueError('unknown/duplicate edit ID')
-        selected=[e for e in outbox if e['id'] in edit_ids and e['id'] not in done]
+        requested=set(edit_ids); cancelled=set(); restore={}
+        for e in outbox:
+            if e['operation']!='undoDelete' or e['id'] in done: continue
+            deletion=e['undoDeleteID']
+            if not ({e['id'],deletion} & requested): continue
+            before=acknowledgements.get(deletion)
+            if before is None:
+                requested.update((e['id'],deletion))
+                cancelled.update((e['id'],deletion))
+            elif before['status']=='conflict':
+                cancelled.add(e['id'])
+            else:
+                restore[e['id']]=before.get('deletedTask')
+        selected=[e for e in outbox if e['id'] in requested and e['id'] not in done]
         for e in selected:
             if e.get('target') not in ('pageTask','pageList'): raise ValueError('non-Page edit: use edits.py apply')
             if e['baseSnapshotRevision']>expected: raise ValueError('edit refers to future snapshot')
-            if e['operation']!='setCompleted': text_value(e['text'],120 if e['target']=='pageList' else 2000)
-            if any(p['sequence']<e['sequence'] and key(p)==key(e) and p['id'] not in done and p['id'] not in edit_ids for p in outbox): raise ValueError('include all pending target predecessors')
+            if e['operation']!='setCompleted': text_value(e['text'],120 if e['target']=='pageList' else 2000,multiline=e['target']=='pageTask')
+            prerequisite={(e['target'],e['listID'],e[field]) for field in ('parentID','afterID') if e.get(field)}
+            prerequisite.add(key(e))
+            if any(p['sequence']<e['sequence'] and key(p) in prerequisite and p['id'] not in done and p['id'] not in requested for p in outbox): raise ValueError('include all pending target predecessors')
         previous=edits.read_json(root/STATE,None)
         if previous and (previous.get('pageID')!=PAGE_ID or previous.get('blockID')!=BLOCK_ID): raise ValueError('wrong mapping manifest')
-        proposal=plan(source,(previous or {}).get('model'),selected)
+        proposal=plan(source,(previous or {}).get('model'),selected,cancelled,restore)
         if len(proposal['intendedMarkdown'].encode())>250*1024: raise ValueError('replacement exceeds safe connector payload size')
         transaction={**proposal,'schemaVersion':1,'transactionID':str(uuid.uuid4()),'phase':'prepared','baseSnapshotRevision':expected,'baseTaskPage':copy.deepcopy(snapshot.get('taskPage')),'edits':selected,'preparedAt':publish.stamp()}
         publish.atomic_json(root/JOURNAL,transaction)
@@ -237,11 +339,41 @@ def finalize(expected,root=publish.ROOT):
         publish.atomic_json(root/STATE,{'schemaVersion':1,'pageID':PAGE_ID,'blockID':BLOCK_ID,'hash':tx['verifiedSource']['hash'],'model':tx['model']})
         for result in tx['results']:
             if result['editID'] not in known:
-                ack['acknowledgements'].append({**result,'snapshotRevision':revision,'acknowledgedAt':publish.stamp(),'pageHash':tx['verifiedSource']['hash']})
+                record={**result,'snapshotRevision':revision,'acknowledgedAt':publish.stamp(),'pageHash':tx['verifiedSource']['hash']}
+                deleted=tx.get('deletedTasks',{}).get(result['editID'])
+                if deleted is not None: record['deletedTask']=deleted
+                ack['acknowledgements'].append(record)
         if tx['results']: publish.atomic_json(root/'edit-acknowledgements.json',ack)
         tx.update(phase='finalized',snapshotRevision=revision)
         publish.atomic_json(root/JOURNAL,tx)
         return {'status':'finalized','snapshotRevision':revision,'acknowledgements':[a for a in ack['acknowledgements'] if a['editID'] in {e['id'] for e in tx['edits']}]}
+
+def retire_stale_read(page_read,transaction_id,expected,root=publish.ROOT):
+    """Retire only a stale read-only import that could not emit a Page write."""
+    root=pathlib.Path(root); current=source_read(page_read)
+    with publish.publication_lock(root):
+        tx=load(root/JOURNAL); snapshot=load(root/'status.json')
+        if tx.get('phase')!='prepared' or tx.get('transactionID')!=transaction_id:
+            raise ValueError('transaction identity/state mismatch')
+        if snapshot.get('revision')!=expected or tx.get('baseSnapshotRevision')!=expected or snapshot.get('taskPage')!=tx.get('baseTaskPage'):
+            raise ValueError('snapshot changed; reconcile before retiring')
+        base=tx['source']
+        if (tx.get('schemaVersion')!=1 or tx.get('edits')!=[] or tx.get('results')!=[]
+            or any(k in tx for k in ('operation','receipt','verifiedSource','verifiedAt'))
+            or base.get('pageID')!=PAGE_ID or base.get('blockID')!=BLOCK_ID
+            or base['markdown']!=tx['intendedMarkdown']
+            or digest(base['markdown'])!=base['hash'] or base['hash']!=tx['intendedHash']):
+            raise ValueError('not a proven read-only transaction; never retire an unknown write')
+        if current['hash']==base['hash']:
+            raise ValueError('canonical source is unchanged; verify and finalize normally')
+        history=root/('page-sync-retired-read-'+transaction_id+'.json')
+        record={**tx,'readbackHash':current['hash']}
+        if history.exists() and load(history)!=record:
+            raise ValueError('retired-read history mismatch')
+        if not history.exists(): publish.atomic_json(history,record)
+        tx.update(phase='finalized',retiredRead=True,snapshotRevision=expected)
+        publish.atomic_json(root/JOURNAL,tx)
+        return {'status':'retired_stale_read','acknowledged':False,'snapshotRevision':expected}
 
 def abandon(page_read,receipt,transaction_id,root=publish.ROOT):
     """Rebase only after the connector definitively rejected this transaction.
@@ -269,10 +401,12 @@ def abandon(page_read,receipt,transaction_id,root=publish.ROOT):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__); parser.add_argument('--root',type=pathlib.Path,default=publish.ROOT)
     sub=parser.add_subparsers(dest='command',required=True)
-    for name in ('prepare','import','verify-commit','abandon'):
+    for name in ('prepare','import','verify-commit','abandon','retire-stale-read'):
         p=sub.add_parser(name); p.add_argument('--page-read',type=pathlib.Path,required=True)
         if name in ('prepare','import'): p.add_argument('--expected-revision',type=int,required=True)
         if name=='prepare': p.add_argument('--edit-id',action='append',required=True)
+        if name=='retire-stale-read':
+            p.add_argument('--transaction-id',required=True); p.add_argument('--expected-revision',type=int,required=True)
         if name=='abandon':
             p.add_argument('--write-receipt',type=pathlib.Path,required=True); p.add_argument('--transaction-id',required=True)
     p=sub.add_parser('finalize'); p.add_argument('--expected-revision',type=int,required=True)
@@ -282,6 +416,7 @@ if __name__=='__main__':
         if args.command in ('prepare','import'): result=prepare(load(args.page_read),args.edit_id if args.command=='prepare' else [],args.expected_revision,args.root)
         elif args.command=='verify-commit': result=verify_commit(load(args.page_read),args.root)
         elif args.command=='finalize': result=finalize(args.expected_revision,args.root)
+        elif args.command=='retire-stale-read': result=retire_stale_read(load(args.page_read),args.transaction_id,args.expected_revision,args.root)
         elif args.command=='abandon': result=abandon(load(args.page_read),load(args.write_receipt),args.transaction_id,args.root)
         else: result=edits.read_json(args.root/JOURNAL,{'status':'none'})
     except (ValueError,OSError,KeyError,TypeError) as exc: parser.exit(1,str(exc)+'\n')

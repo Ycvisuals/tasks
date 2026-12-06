@@ -25,18 +25,18 @@ Outbox schemaVersion 2 accepts existing v1 edits unchanged alongside new records
 | target | operation | fields |
 | --- | --- | --- |
 | pageTask | replace | listID,rowID,basePageHash,baseText,text |
-| pageTask | add | listID,rowID (new UUID),basePageHash,text; baseText absent/null |
+| pageTask | add | listID,rowID (new UUID),basePageHash,text,parentID?,afterID?; baseText absent/null |
 | pageTask | setCompleted | listID,rowID,basePageHash,baseCompleted,completed |
 | pageList | rename | listID,basePageHash,baseText,text |
 | columnTitle | rename | columnID,baseText,text |
 
-Extra compatibility fields such as columnID, rowID on a list title, section or text on a checkbox are permitted. Page-task additions append a new top-level task; nested additions are not yet supported. Existing nested tasks can be edited or checked. There is no deletion, move or automatic archive operation.
+Extra compatibility fields such as columnID, rowID on a list title, section or text on a checkbox are permitted. `parentID` identifies the parent of a nested addition. `afterID` identifies a preceding sibling at that same level. Task text can contain newlines, which are stored as `<br>` in the label paragraph to preserve the Markdown table structure.
 
 Acknowledgements retain their original schema. Page acknowledgements add `pageHash`. A Page edit cannot be acknowledged through `edits.py apply`; that command explicitly rejects it. Use `edits.py apply` for legacy rows, or a separate batch for columnTitle edits. Neither path rewrites the immutable outbox.
 
 ## Scheduler sequence
 
-Use absolute paths or work from the checkout root. Commands below write bridge transaction state; only finalize publishes the snapshot and acknowledgements. Never supply a synthetic or old fixture as production Page evidence.
+Use absolute paths or work from `~/dot-progress`. Commands below write bridge transaction state; only finalize publishes the snapshot and acknowledgements. Never supply a synthetic or old fixture as production Page evidence.
 
 1. Read current `status.json` and run `python3 scripts/edits.py list-pending`.
 2. Inspect `python3 scripts/page_sync.py status` before starting anything new. If a transaction is unfinished, recover it first; do not overwrite it.
@@ -102,3 +102,17 @@ Canonical normalization that changes the intended byte representation also requi
 Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`. Page tests use a synthetic task-table fixture and temporary roots only. They do not contact Pages or modify production JSON. Coverage includes actual nested tasks, markup preservation, unsafe field/identity cases, concurrent Page edits, outbox appends, hash/revision guards, unknown writes, rejected-write rebasing, and crashes between Page verification, publication and acknowledgement.
 
 The connected Page write/readback round trip is an integration check performed by the authorized root when an actual user edit is ready; unit tests alone do not demonstrate that remote write path.
+
+### Stale read-only imports
+
+A prepared import with no edits or results and identical source and intended bytes cannot emit a Page write. If a fresh canonical read shows that Page content has since changed, use `retire-stale-read --page-read FRESH --transaction-id EXACT --expected-revision CURRENT` before preparing a new read-only import. It validates the exact journal and snapshot identities, retains the former journal in an audit file, and neither changes Page content nor acknowledges any edit. It explicitly rejects any transaction that could have emitted a write. For a matching source use the ordinary verify/finalize path.
+
+### Confirmed task deletion
+The widget only offers deletion for a checkbox row without descendants and with no pending edits. Its confirmation queues one `pageTask/delete`, carrying the actual displayed Page hash and original text and completion. The planner requires the exact current source hash, rechecks the identity and leaf status, preserves every other row and stable identity, and uses the ordinary expected-hash write/readback. If the Page changed, it keeps the row and shows a conflict; never retry against a newly chosen identity. No deletion is inferred from a click on the pin, from checkbox completion, or from hiding a widget panel.
+
+Cmd+Z can queue a `pageTask/undoDelete` tied to the exact original deletion ID. Include it in ordinary Page preparation. Before a deletion is prepared the two requests are acknowledged together with a verified no-op. If a deletion already reached the Page, finalize its original transaction first. The undo then restores the exact verified markup and original row ID under the ordinary Page hash guard, provided the affected list still matches its state just after deletion. Changes to that list yield a conflict instead of overwriting its contents. The temporary local display of an undo is not a verified Page write.
+
+### Creating subtasks
+A deliberate widget add under a parent uses `pageTask/add` with `parentID` and a new child ID. Include pending parent predecessors in the same transaction if required. The planner writes into that exact parent's existing unordered list, or creates one after its label, with no change to sibling content or IDs. A missing or ambiguous parent is a conflict, never a new root task. The ordinary expected-hash operation and exact readback govern the write. Branch collapse remains a local view preference and never changes Page content.
+
+Enter in a task editor queues the current text and opens a sibling. The sibling addition carries `afterID` and, when nested, the same `parentID`. Prepare pending edits to the anchor in sequence with the addition. The planner inserts after the anchor's complete list item and reports a conflict if the anchor can no longer be verified under the requested parent. Shift+Enter stays within the current label.

@@ -30,6 +30,10 @@ struct LocalEdit: Codable, Identifiable {
     var completed: Bool? = nil
     var basePageHash: String? = nil
     var parentID: String? = nil
+    var undoDeleteID: String? = nil
+    var restoredTask: PageTask? = nil
+    var restoredIndex: Int? = nil
+    var afterID: String? = nil
 }
 struct EditOutbox: Codable {
     var schemaVersion = 1
@@ -47,6 +51,10 @@ struct EditAcknowledgements: Codable {
     var schemaVersion = 1
     var acknowledgements: [EditAcknowledgement] = []
 }
+struct DismissedNotices: Codable {
+    var schemaVersion = 1
+    var editIDs: Set<String> = []
+}
 struct DisplayLine: Identifiable {
     var row: TaskLine
     var pending = false
@@ -55,15 +63,37 @@ struct DisplayLine: Identifiable {
 }
 func editDecoder() -> JSONDecoder { let d=JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }
 func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.prettyPrinted,.sortedKeys]; return e }
+
+@MainActor final class BoardUndo: ObservableObject {
+    @Published private(set) var failure: String?
+    private var actions: [(name: String, run: () -> Bool)] = []
+    var actionName: String? { actions.last?.name }
+
+    func register(_ name: String, action: @escaping () -> Bool) {
+        actions.append((name, action))
+        if actions.count > 64 { actions.removeFirst() }
+        failure = nil
+    }
+
+    func perform() {
+        guard let action = actions.popLast() else { return }
+        failure = action.run() ? nil : "לא ניתן לבטל את הפעולה ״\(action.name)״ במצב הנוכחי"
+    }
+}
+
 @MainActor final class LocalEditStore: ObservableObject {
     @Published var outbox = EditOutbox()
     @Published var acknowledgements = EditAcknowledgements()
+    @Published private var dismissedNotices = DismissedNotices()
     @Published var error: String?
     let outboxURL: URL
     let acknowledgementURL: URL
+    weak var undo: BoardUndo?
     private var timer: Timer?
     private var lastOutboxData:Data?
     private var lastAckData:Data?
+    private var lastDismissedData:Data?
+    var dismissedURL:URL { acknowledgementURL.deletingLastPathComponent().appendingPathComponent(acknowledgementURL.lastPathComponent.hasPrefix("qa-") ? "qa-dismissed-notices.json":"dismissed-notices.json") }
     init(outboxURL:URL,acknowledgementURL:URL) {
         self.outboxURL=outboxURL; self.acknowledgementURL=acknowledgementURL
         reload()
@@ -72,8 +102,12 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
     func reload() {
         if let d=try? Data(contentsOf:outboxURL),d != lastOutboxData,let v=try? editDecoder().decode(EditOutbox.self,from:d),[1,2].contains(v.schemaVersion) { outbox=v;lastOutboxData=d }
         if let d=try? Data(contentsOf:acknowledgementURL),d != lastAckData,let v=try? editDecoder().decode(EditAcknowledgements.self,from:d),v.schemaVersion==1 { acknowledgements=v;lastAckData=d }
+        if let d=try? Data(contentsOf:dismissedURL),d != lastDismissedData,
+           let value=try? editDecoder().decode(DismissedNotices.self,from:d),value.schemaVersion==1 {
+            dismissedNotices=value; lastDismissedData=d
+        }
     }
-    @discardableResult func save(columnID:String,row:TaskLine,text:String,isNew:Bool,baseRevision:Int) -> Bool {
+    @discardableResult func save(columnID:String,row:TaskLine,text:String,isNew:Bool,baseRevision:Int,editID:String = UUID().uuidString) -> Bool {
         let cleaned=text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !cleaned.isEmpty,cleaned.count<=2000,isNew ? columnID == "tasks" : true else { error="יש להזין טקסט קצר וברור."; return false }
         if !isNew && cleaned == row.text { return true }
@@ -86,8 +120,9 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             var latest=EditOutbox()
             if FileManager.default.fileExists(atPath:outboxURL.path) { latest=try editDecoder().decode(EditOutbox.self,from:Data(contentsOf:outboxURL)) }
             guard [1,2].contains(latest.schemaVersion) else { throw NSError(domain:"Edits",code:1) }
+            if latest.edits.contains(where: { $0.id == editID }) { return true }
             latest.revision += 1
-            latest.edits.append(LocalEdit(id:UUID().uuidString,sequence:latest.revision,columnID:columnID,rowID:row.id,operation:isNew ? "add":"replace",section:row.section,baseText:isNew ? nil:row.text,text:cleaned,createdAt:Date(),baseSnapshotRevision:baseRevision))
+            latest.edits.append(LocalEdit(id:editID,sequence:latest.revision,columnID:columnID,rowID:row.id,operation:isNew ? "add":"replace",section:row.section,baseText:isNew ? nil:row.text,text:cleaned,createdAt:Date(),baseSnapshotRevision:baseRevision))
             try editEncoder().encode(latest).write(to:outboxURL,options:.atomic)
             outbox=latest; error=nil; return true
         } catch { self.error="לא ניתן לשמור כרגע. השינוי עדיין לא נשלח."; return false }
@@ -101,8 +136,9 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             var latest=EditOutbox()
             if FileManager.default.fileExists(atPath:outboxURL.path) { latest=try editDecoder().decode(EditOutbox.self,from:Data(contentsOf:outboxURL)) }
             guard [1,2].contains(latest.schemaVersion) else { throw NSError(domain:"Edits",code:2) }
+            if latest.edits.contains(where: { $0.id == edit.id }) { return true }
             latest.schemaVersion=2; latest.revision += 1
-            latest.edits.append(LocalEdit(id:edit.id,sequence:latest.revision,columnID:edit.columnID,rowID:edit.rowID,operation:edit.operation,section:edit.section,baseText:edit.baseText,text:edit.text,createdAt:edit.createdAt,baseSnapshotRevision:edit.baseSnapshotRevision,target:edit.target,listID:edit.listID,baseCompleted:edit.baseCompleted,completed:edit.completed,basePageHash:edit.basePageHash,parentID:edit.parentID))
+            latest.edits.append(LocalEdit(id:edit.id,sequence:latest.revision,columnID:edit.columnID,rowID:edit.rowID,operation:edit.operation,section:edit.section,baseText:edit.baseText,text:edit.text,createdAt:edit.createdAt,baseSnapshotRevision:edit.baseSnapshotRevision,target:edit.target,listID:edit.listID,baseCompleted:edit.baseCompleted,completed:edit.completed,basePageHash:edit.basePageHash,parentID:edit.parentID,undoDeleteID:edit.undoDeleteID,restoredTask:edit.restoredTask,restoredIndex:edit.restoredIndex,afterID:edit.afterID))
             try editEncoder().encode(latest).write(to:outboxURL,options:.atomic)
             outbox=latest;error=nil;return true
         } catch { self.error="השמירה לא הצליחה. העריכה לא נשלחה.";return false }
@@ -113,7 +149,9 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
         func key(_ e:LocalEdit)->String { (e.listID ?? e.columnID)+"/"+e.rowID+"/"+(e.operation=="setCompleted" ? "completed":"text") }
         var through:[String:Int]=[:]
         for e in selected { if let a=acks[e.id],a.status=="applied",revision>=a.snapshotRevision { through[key(e)]=max(through[key(e)] ?? 0,e.sequence) } }
-        return selected.filter { $0.sequence>(through[key($0)] ?? 0) }.sorted { $0.sequence<$1.sequence }
+        return selected.filter { edit in
+            edit.sequence>(through[key(edit)] ?? 0) && !(acks[edit.id]?.status=="conflict" && dismissedNotices.editIDs.contains(edit.id))
+        }.sorted { $0.sequence<$1.sequence }
     }
     func isConflict(_ id:String)->Bool { acknowledgements.acknowledgements.last(where: { $0.editID==id })?.status=="conflict" }
     func columnTitle(_ column:WorkColumn,revision:Int)->String { pending(target:"columnTitle",revision:revision).last(where:{ $0.columnID==column.id })?.text ?? column.title }
@@ -125,28 +163,87 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             if let id=e.listID,!lists.contains(where:{ $0.id==id }) { lists.append(PageTaskList(id:id,title:"עריכות שמורות · מקור שהשתנה",items:[])) }
         }
         for e in listEdits { if let i=lists.firstIndex(where:{ $0.id==e.listID }) { lists[i].title=e.text } }
+        let reversedDeletes = Set(taskEdits.filter { $0.operation == "undoDelete" && !isConflict($0.id) }.compactMap(\.undoDeleteID))
         for e in taskEdits {
             guard let i=lists.firstIndex(where:{ $0.id==e.listID }) else { continue }
+            if e.operation == "delete" && reversedDeletes.contains(e.id) { continue }
+            if e.operation=="delete" && !isConflict(e.id) {
+                lists[i].items.removeAll { $0.id==e.rowID }
+                continue
+            }
+            if e.operation == "undoDelete" {
+                if !lists[i].items.contains(where: { $0.id == e.rowID }), var restored = e.restoredTask {
+                    restored.pending = true
+                    restored.conflict = isConflict(e.id)
+                    restored.missingSource = restored.conflict
+                    let index = max(0, min(e.restoredIndex ?? lists[i].items.count, lists[i].items.count))
+                    lists[i].items.insert(restored, at: index)
+                }
+                continue
+            }
             if !lists[i].items.contains(where:{ $0.id==e.rowID }) {
-                lists[i].items.append(PageTask(id:e.rowID,text:e.operation=="setCompleted" ? e.text:e.baseText ?? e.text,completed:e.baseCompleted ?? false,parentID:e.parentID,pending:true,conflict:e.operation != "add",missingSource:e.operation != "add"))
+                let new=PageTask(id:e.rowID,text:e.operation=="setCompleted" ? e.text:e.baseText ?? e.text,completed:e.baseCompleted ?? false,parentID:e.parentID,pending:true,conflict:e.operation != "add",missingSource:e.operation != "add")
+                let rows=lists[i].items
+                if let after=e.afterID, let anchor=rows.first(where:{$0.id==after}), anchor.parentID==e.parentID,
+                   let index=PageTaskTree(rows).endOfBranch(after,in:rows) {
+                    lists[i].items.insert(new,at:index)
+                } else {
+                    lists[i].items.append(new)
+                }
             }
             guard let j=lists[i].items.firstIndex(where:{ $0.id==e.rowID }) else { continue }
             if e.operation=="setCompleted",let value=e.completed { lists[i].items[j].completed=value }
-            else { lists[i].items[j].text=e.text }
+            else {
+                lists[i].items[j].text=e.text
+                if e.operation=="makeCheckable" { lists[i].items[j].checkable=true;lists[i].items[j].completed=false }
+            }
             lists[i].items[j].pending=true
             lists[i].items[j].conflict=lists[i].items[j].conflict || isConflict(e.id)
         }
         return lists
     }
-    func saveDraft(_ draft:EditDraft,columnID:String,text:String)->Bool {
+    func saveDraft(_ draft:EditDraft,columnID:String,text:String,editID:String = UUID().uuidString)->Bool {
         guard let target=draft.target else {
             var row=draft.row;if let base=draft.baseText { row.text=base }
-            return save(columnID:columnID,row:row,text:text,isNew:draft.isNew,baseRevision:draft.revision)
+            return save(columnID:columnID,row:row,text:text,isNew:draft.isNew,baseRevision:draft.revision,editID:editID)
         }
-        let cleaned=text.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !cleaned.isEmpty,!cleaned.contains("\n"),!cleaned.contains("\r"),cleaned.count <= (target=="pageTask" ? 2000:120) else { error="יש להזין שורה אחת שאינה ריקה, עד 120 תווים בכותרת או 2,000 במשימה.";return false }
+        let isTask=target=="pageTask"
+        let cleaned=isTask ? Self.cleanTaskText(text) : text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard isTask ? Self.validTaskText(cleaned) : (!cleaned.isEmpty && cleaned.count<=120 && !cleaned.contains("\n") && !cleaned.contains("\r")) else {
+            error="יש להזין טקסט שאינו ריק, עד 120 תווים בכותרת או 2,000 במשימה."
+            return false
+        }
+        if draft.parentID != nil || draft.afterID != nil {
+            guard isTask,draft.isNew,draft.parentID != draft.row.id,draft.afterID != draft.row.id else { return false }
+        }
         if !draft.isNew && draft.baseText == nil && cleaned==draft.row.text { return true }
-        return append(LocalEdit(id:UUID().uuidString,sequence:0,columnID:columnID,rowID:draft.row.id,operation:draft.isNew ? "add":target=="pageTask" ? "replace":"rename",section:"current",baseText:draft.isNew ? nil:draft.baseText ?? draft.row.text,text:cleaned,createdAt:Date(),baseSnapshotRevision:draft.revision,target:target,listID:draft.listID,basePageHash:draft.pageHash))
+        return append(LocalEdit(id:editID,sequence:0,columnID:columnID,rowID:draft.row.id,operation:draft.isNew ? "add":isTask ? "replace":"rename",section:"current",baseText:draft.isNew ? nil:draft.baseText ?? draft.row.text,text:cleaned,createdAt:Date(),baseSnapshotRevision:draft.revision,target:target,listID:draft.listID,basePageHash:draft.pageHash,parentID:draft.parentID,afterID:draft.afterID))
+    }
+    private static func cleanTaskText(_ text:String)->String {
+        text.replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
+            .trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+    private static func validTaskText(_ text:String)->Bool {
+        !text.isEmpty && text.unicodeScalars.count<=2000 && text.unicodeScalars.allSatisfy { $0.value==10 || $0.value>=32 }
+    }
+    func makeCheckable(_ task:PageTask,listID:String,revision:Int,pageHash:String?,text:String,editID:String = UUID().uuidString)->Bool {
+        let clean=Self.cleanTaskText(text)
+        guard task.checkable==false,!task.missingSource,let pageHash,Self.validTaskText(clean) else { return false }
+        return append(LocalEdit(id:editID,sequence:0,columnID:"tasks",rowID:task.id,operation:"makeCheckable",
+            section:"current",baseText:task.text,text:clean,createdAt:Date(),baseSnapshotRevision:revision,target:"pageTask",listID:listID,basePageHash:pageHash))
+    }
+    func deleteTask(_ task:PageTask,listID:String,snapshot:Snapshot)->Bool {
+        guard task.checkable != false,!task.missingSource,!task.pending,let hash=snapshot.taskPage?.hash,
+              let original=snapshot.taskLists?.first(where:{$0.id==listID}),
+              let index = original.items.firstIndex(where:{$0.id==task.id && $0.text==task.text && $0.completed==task.completed}),
+              !original.items.contains(where:{$0.parentID==task.id}),
+              !pending(target:"pageTask",revision:snapshot.revision).contains(where:{$0.listID==listID && $0.rowID==task.id}) else { return false }
+        let deleteID = UUID().uuidString
+        guard append(LocalEdit(id:deleteID,sequence:0,columnID:"tasks",rowID:task.id,operation:"delete",section:"current",baseText:task.text,text:task.text,createdAt:Date(),baseSnapshotRevision:snapshot.revision,target:"pageTask",listID:listID,baseCompleted:task.completed,basePageHash:hash)) else { return false }
+        undo?.register("מחיקה") { [weak self] in
+            self?.append(LocalEdit(id:UUID().uuidString,sequence:0,columnID:"tasks",rowID:task.id,operation:"undoDelete",section:"current",baseText:task.text,text:task.text,createdAt:Date(),baseSnapshotRevision:snapshot.revision,target:"pageTask",listID:listID,baseCompleted:task.completed,basePageHash:hash,undoDeleteID:deleteID,restoredTask:original.items[index],restoredIndex:index)) ?? false
+        }
+        return true
     }
     func toggle(_ task:PageTask,listID:String,snapshot:Snapshot)->Bool {
         guard task.checkable != false else { return false }
@@ -187,26 +284,73 @@ func safeURL(_ value:String?) -> URL? {
 }
 struct RTLTextEditor: NSViewRepresentable {
     @Binding var text:String
+    var compact=false
+    var size:CGFloat=13
+    var weight:NSFont.Weight = .regular
+    var isVisible=true
+    var submit:(()->Void)? = nil
+    var cancel:(()->Void)? = nil
+    private var font:NSFont { .systemFont(ofSize:size,weight:weight) }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context:Context) -> NSScrollView {
         let scroll=NSTextView.scrollableTextView(); let view=scroll.documentView as! NSTextView
-        view.delegate=context.coordinator; view.isRichText=false; view.isEditable=true; view.isSelectable=true; view.font=NSFont.systemFont(ofSize:13)
-        view.alignment = .right; view.baseWritingDirection = .rightToLeft; view.textColor = .labelColor
-        view.backgroundColor = .clear; view.drawsBackground=false; view.textContainerInset=NSSize(width:8,height:8)
-        view.isAutomaticQuoteSubstitutionEnabled=false; view.string=text; return scroll
+        let paragraph=NSMutableParagraphStyle(); paragraph.alignment = .right; paragraph.baseWritingDirection = .rightToLeft
+        view.delegate=context.coordinator; view.isRichText=false; view.allowsUndo=true
+        view.isEditable=isVisible; view.isSelectable=isVisible; view.font=font
+        view.defaultParagraphStyle=paragraph; view.alignment = .right; view.baseWritingDirection = .rightToLeft; view.textColor = .labelColor
+        view.backgroundColor = .clear; view.drawsBackground=false
+        view.textContainerInset=compact ? NSSize(width:3,height:4) : NSSize(width:8,height:8)
+        view.isAutomaticQuoteSubstitutionEnabled=false; view.string=text
+        scroll.drawsBackground=false; scroll.autohidesScrollers=true; scroll.scrollerStyle = .overlay
+        if submit != nil {
+            view.setAccessibilityLabel("עריכת טקסט")
+            DispatchQueue.main.async { [weak view, weak coordinator=context.coordinator] in
+                guard let view, coordinator?.parent.isVisible==true, let window=view.window else { return }
+                window.makeFirstResponder(view)
+                view.setSelectedRange(NSRange(location:view.string.utf16.count,length:0))
+            }
+        }
+        return scroll
     }
     func updateNSView(_ scroll:NSScrollView,context:Context) {
         context.coordinator.parent=self
         let view=scroll.documentView as! NSTextView
-        if view.string != text { view.string=text }
+        view.isEditable=isVisible; view.isSelectable=isVisible
+        if !isVisible && view.window?.firstResponder===view { view.window?.makeFirstResponder(nil) }
+        if !view.hasMarkedText() && view.string != text { view.string=text }
+    }
+    func sizeThatFits(_ proposal:ProposedViewSize,nsView:NSScrollView,context:Context)->CGSize? {
+        guard compact,let width=proposal.width,width.isFinite else { return nil }
+        let bounds=(text+"\u{200b}").boundingRect(with:NSSize(width:max(1,width-16),height:CGFloat.greatestFiniteMagnitude),
+            options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:font])
+        return CGSize(width:width,height:min(120,max(23,ceil(bounds.height)+10)))
     }
     class Coordinator:NSObject,NSTextViewDelegate {
         var parent:RTLTextEditor
         init(_ parent:RTLTextEditor) { self.parent=parent }
-        func textDidChange(_ notification:Notification) { if let view=notification.object as? NSTextView { parent.text=view.string } }
+        func textDidChange(_ notification:Notification) { if parent.isVisible,let view=notification.object as? NSTextView { parent.text=view.string } }
+        func textView(_ view:NSTextView,doCommandBy selector:Selector)->Bool {
+            guard parent.isVisible else { return true }
+            guard !view.hasMarkedText() else { return false }
+            if selector == #selector(NSResponder.cancelOperation(_:)),let cancel=parent.cancel { cancel();return true }
+            guard let submit=parent.submit else { return false }
+            if parent.compact && selector == #selector(NSResponder.insertTab(_:)) { view.window?.selectNextKeyView(view);return true }
+            if parent.compact && selector == #selector(NSResponder.insertBacktab(_:)) { view.window?.selectPreviousKeyView(view);return true }
+            guard selector == #selector(NSResponder.insertNewline(_:)) || selector == #selector(NSResponder.insertLineBreak(_:)) ||
+                selector == NSSelectorFromString("insertNewlineIgnoringFieldEditor:") else { return false }
+            let modifiers=NSApp.currentEvent?.modifierFlags.intersection([.shift,.command,.option,.control]) ?? []
+            if modifiers == .shift {
+                view.insertText("\n",replacementRange:view.selectedRange())
+                return true
+            }
+            guard modifiers.isEmpty else { return false }
+            parent.text=view.string
+            submit()
+            return true
+        }
     }
 }
-struct EditDraft:Identifiable {
+struct EditDraft:Codable, Identifiable {
     let row:TaskLine
     let isNew:Bool
     let revision:Int
@@ -214,33 +358,49 @@ struct EditDraft:Identifiable {
     var target:String? = nil
     var listID:String? = nil
     var pageHash:String? = nil
+    var parentID:String? = nil
+    var afterID:String? = nil
     var id:String { row.id }
 }
 struct EditLinePopover:View {
     let draft:EditDraft
     let save:(String)->Bool
     let cancel:()->Void
+    let draftChanged:(String)->Void
+    let nextTask:(()->Void)?
+    let restored:Bool
     @State var text:String
     @State var failed=false
-    init(draft:EditDraft,save:@escaping(String)->Bool,cancel:@escaping()->Void) { self.draft=draft;self.save=save;self.cancel=cancel;_text=State(initialValue:draft.row.text) }
+    init(draft:EditDraft,initialText:String?=nil,restored:Bool=false,save:@escaping(String)->Bool,cancel:@escaping()->Void,draftChanged:@escaping(String)->Void={_ in},nextTask:(()->Void)?=nil) {
+        self.draft=draft;self.save=save;self.cancel=cancel;self.draftChanged=draftChanged;self.restored=restored;self.nextTask=nextTask
+        _text=State(initialValue:initialText ?? draft.row.text)
+    }
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
-            Text(draft.isNew ? "הוספת משימה":["pageList","columnTitle"].contains(draft.target ?? "") ? "עריכת כותרת":"עריכת השורה").font(.system(size:15,weight:.semibold))
+            Text(restored ? "המשך טיוטה" : draft.isNew ? "הוספת משימה":["pageList","columnTitle"].contains(draft.target ?? "") ? "עריכת כותרת":"עריכת השורה").font(.system(size:15,weight:.semibold))
             if let base=draft.baseText,base != draft.row.text {
                 Text(rtl("המקור השתנה במקביל: "+base)).font(.system(size:10)).foregroundStyle(.orange).lineLimit(3)
             }
-            RTLTextEditor(text:$text).frame(height:105).background(Color.white.opacity(0.055),in:RoundedRectangle(cornerRadius:8))
+            RTLTextEditor(text:Binding(get:{text},set:{ value in text=value;draftChanged(value) }),
+                          submit:nextTask == nil ? nil : saveAndContinue,cancel:nextTask == nil ? nil : cancel)
+                .frame(height:105).background(Color.white.opacity(0.055),in:RoundedRectangle(cornerRadius:8))
             Text(failed ? "השמירה לא הצליחה. אפשר לנסות שוב.":"נשמר מיד בלוח. dot תקבל את העדכון בסנכרון הבא כשהמק זמין.")
                 .font(.system(size:10)).foregroundStyle(failed ? Color.red:Color.secondary).fixedSize(horizontal:false,vertical:true)
-            HStack { Button("ביטול",action:cancel); Spacer(); Button("שמירה") { failed = !save(text) }.buttonStyle(.borderedProminent).disabled(text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) }
+            HStack { Button(restored ? "מחיקת טיוטה":"ביטול",action:cancel); Spacer(); Button("שמירה") { failed = !save(text) }.buttonStyle(.borderedProminent).disabled(text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) }
         }.padding(16).frame(width:340).environment(\.layoutDirection,.rightToLeft).multilineTextAlignment(.leading).preferredColorScheme(.dark)
+    }
+    private func saveAndContinue() {
+        if draft.isNew && text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { cancel();return }
+        failed = !save(text)
+        if !failed { nextTask?() }
     }
 }
 struct EditableRows:View {
     let title:String
     let lines:[DisplayLine]
     let next:Bool
-    let saver:(TaskLine)->((String)->Bool)
+    let columnID:String
+    let context:(TaskLine)->EditDraft
     @Environment(\.boardScale) var scale
     var body:some View {
         VStack(alignment:.leading,spacing:5*scale) {
@@ -248,7 +408,7 @@ struct EditableRows:View {
             ForEach(lines) { line in
                 HStack(alignment:.top,spacing:5*scale) {
                     Image(systemName:next ? "arrow.left":"circle.fill").boardFont(next ? 7:3,weight:.medium).foregroundStyle(next ? mint:Color.secondary).frame(width:7*scale,height:13*scale)
-                    InlineEditableText(text:line.row.text,pending:line.pending,conflict:line.conflict,doubleClick:safeURL(line.row.url).map { url in { NSWorkspace.shared.open(url) } },save:saver(line.row))
+                    InlineEditableText(text:line.row.text,pending:line.pending,conflict:line.conflict,columnID:columnID,context:context(line.row))
                 }.contextMenu { if let url=safeURL(line.row.url) { Link("פתיחת המקור",destination:url) } }
             }
         }.frame(maxWidth:.infinity,alignment:.leading)
@@ -319,6 +479,35 @@ struct EditableRows:View {
     try check(store.outbox.edits.count==previousCount+1 && store.outbox.edits.last?.baseText=="מקור חדש","conflict resubmission has new canonical base")
     let orphans=store.lists([],revision:snapshot.revision)
     try check(orphans.contains { $0.items.contains { $0.id=="task-a" && $0.missingSource && $0.conflict && $0.text=="התוכן שלי" } },"missing source retains visible proposal")
-    try check(!store.saveDraft(textDraft,columnID:"tasks",text:"שורה\nנוספת"),"unsupported multiline rejected before queue")
-    print("PASS 31 edit tests (v1 and Page v2): save, overlay, base version, persistence, add, pending receipt, applied receipt, conflict retention, empty guard, column guard, safe links, isolated files")
+    let dismissedID=store.outbox.edits.last!.id
+    acks.acknowledgements.append(EditAcknowledgement(editID:dismissedID,status:"conflict",snapshotRevision:snapshot.revision,note:"orphan",acknowledgedAt:Date()))
+    try editEncoder().encode(acks).write(to:store.acknowledgementURL,options:.atomic)
+    try editEncoder().encode(DismissedNotices(editIDs:[dismissedID,textEdit.id])).write(to:store.dismissedURL,options:.atomic)
+    store.reload()
+    let pendingIDs=store.pending(target:"pageTask",revision:snapshot.revision).map(\.id)
+    try check(!pendingIDs.contains(dismissedID) && pendingIDs.contains(textEdit.id),"dismiss only the explicitly acknowledged conflict; keep pending edits")
+    try check(store.saveDraft(textDraft,columnID:"tasks",text:"שורה\nנוספת"),"multiline task saved to the outbox")
+    try check(store.lists([page],revision:snapshot.revision)[0].items[0].text=="שורה\nנוספת","multiline task displayed with its line break")
+    let context=PageTask(id:"context-test",text:"טקסט לפני",completed:false,checkable:false)
+    try check(store.makeCheckable(context,listID:page.id,revision:snapshot.revision,pageHash:"hash-a",text:"טקסט משימה"),"conversion edit recorded")
+    let converted=store.lists([PageTaskList(id:page.id,title:page.title,items:[context])],revision:snapshot.revision)[0].items.first(where:{$0.id==context.id})
+    try check(converted?.checkable==true && converted?.completed==false && converted?.text=="טקסט משימה","conversion displays new circle and edited text")
+    let draftFile = directory.appendingPathComponent("drafts.json")
+    let draftStore = DraftStore(url: draftFile, submitted: [])
+    let childContext = EditDraft(row:TaskLine(id:UUID().uuidString,section:"current",text:"",url:nil),
+                                 isNew:true,revision:snapshot.revision,target:"pageTask",listID:page.id,
+                                 pageHash:String(repeating:"a",count:64),parentID:context.id)
+    let session = draftStore.begin(childContext, columnID:"tasks")!
+    let editCount = store.outbox.edits.count
+    draftStore.update(session,text:"טיוטה שלא נשלחה")
+    try check(draftStore.available.isEmpty && store.outbox.edits.count == editCount,"typing stays out of the outbox")
+    let reopened = DraftStore(url:draftFile,submitted:[])
+    let restoredDraft = reopened.available.first
+    try check(restoredDraft?.id == session.id && restoredDraft?.text == "טיוטה שלא נשלחה" && restoredDraft?.context.parentID == childContext.parentID,
+              "restart recovers the exact text and nested target")
+    try check(store.saveDraft(childContext,columnID:"tasks",text:"טיוטה שלא נשלחה",editID:session.id),"explicit draft save")
+    try check(store.saveDraft(childContext,columnID:"tasks",text:"טיוטה שלא נשלחה",editID:session.id) && store.outbox.edits.count == editCount + 1,"draft save is idempotent across a crash")
+    try check(DraftStore(url:draftFile,submitted:Set(store.outbox.edits.map(\.id))).available.isEmpty,"a submitted draft is not offered again")
+    print("PASS draft recovery: local persistence, frozen parent and source, idempotent save, submitted draft suppression")
+    print("PASS 34 edit tests (v1 and Page v2): save, overlay, base version, persistence, add, pending receipt, applied receipt, conflict retention, empty guard, column guard, safe links, isolated files")
 }

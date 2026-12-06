@@ -1,9 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Inline editor. The save closure and baseline are frozen when editing begins.
-/// Parent closures must capture value-type row/revision/hash values, not read a
-/// mutable store for their base values when the closure eventually executes.
+/// Freeze the row and its source version when editing begins, including across a restart.
 struct InlineEditableText: View {
     let text: String
     var size: CGFloat = 10.5
@@ -14,20 +12,42 @@ struct InlineEditableText: View {
     var editable: Bool = true
     var isVisible: Bool = true
     var doubleClick: (() -> Void)? = nil
+    var singleClick: (() -> Void)? = nil
     var startEditing: Bool = false
-    var onCancel: (() -> Void)? = nil
-    let save: (String) -> Bool
+    var onFinish: (() -> Void)? = nil
+    var onCreateChild: (() -> Void)? = nil
+    var onCreateSibling: (() -> Void)? = nil
+    var onSave: (() -> Void)? = nil
+    var makeCheckable: ((String, String) -> Bool)? = nil
+    var focusID: TaskFocusID? = nil
+    var onSpace: (() -> Void)? = nil
+    var onBranchKey: ((Bool) -> Void)? = nil
+    var onDelete: (() -> Void)? = nil
+    var columnID = "tasks"
+    let context: EditDraft
 
     @Environment(\.boardScale) private var scale
+    @Environment(\.taskKeyboard) private var keyboard
+    @EnvironmentObject private var drafts: DraftStore
+    @EnvironmentObject private var edits: LocalEditStore
+    @FocusState private var rowFocused: Bool
     @State private var initialConflict = false
     @State private var initialized = false
     @State private var editing = false
     @State private var draft = ""
     @State private var baseline = ""
-    @State private var sessionSave: ((String) -> Bool)?
+    @State private var session: LocalDraft?
+    @State private var sessionConvert: ((String, String) -> Bool)?
     @State private var saveFailed = false
+    @State private var refocusAfterEditing = false
 
     private var sourceChanged: Bool { editing && text != baseline }
+    private var clickHelp: String {
+        guard editable else { return "" }
+        if singleClick != nil { return "לחיצה לקיפול או לפתיחה; לחיצה כפולה לשינוי שם" }
+        if doubleClick != nil { return "לחיצה לעריכה; לחיצה כפולה לפעולה הראשית" }
+        return "לחיצה כפולה לעריכה"
+    }
     private var nativeWeight: NSFont.Weight {
         if weight == .bold || weight == .heavy || weight == .black { return .bold }
         if weight == .semibold { return .semibold }
@@ -41,21 +61,25 @@ struct InlineEditableText: View {
             if editing {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
-                        InlineRTLTextField(text: $draft, size: size * scale, weight: nativeWeight, isVisible: isVisible,
-                                           submit: commit, cancel: discard)
-                            .frame(minHeight: max(23, size * scale + 11))
-                            .accessibilityLabel("עריכת טקסט")
-                        Button(action: commit) {
-                            Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold))
-                                .frame(width: 22, height: 22)
+                        let value = Binding(get: { draft }, set: updateDraft)
+                        if context.target == "pageTask" {
+                            RTLTextEditor(text: value, compact: true, size: size * scale, weight: nativeWeight,
+                                          isVisible: isVisible, submit: submitTask, cancel: discard)
+                                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(mint.opacity(0.55)).allowsHitTesting(false))
+                                .help("Enter למשימה הבאה · Shift+Enter לשורה חדשה · Esc לביטול")
+                                .accessibilityLabel("עריכת טקסט")
+                        } else {
+                            InlineRTLTextField(text: value, size: size * scale, weight: nativeWeight, isVisible: isVisible,
+                                               submit: { commit() }, cancel: discard)
+                                .frame(minHeight: max(23, size * scale + 11))
+                                .help("Enter לשמירה · Esc לביטול").accessibilityLabel("עריכת טקסט")
                         }
-                        .buttonStyle(.plain).help("שמירה (Enter)").accessibilityLabel("שמירה")
-                        Button(action: discard) {
-                            Image(systemName: "xmark").font(.system(size: 10))
-                                .frame(width: 22, height: 22)
+                        if sessionConvert != nil {
+                            Button(action: convertToTask) {
+                                Image(systemName:"circle").font(.system(size:11,weight:.semibold)).frame(width:22,height:22)
+                            }.buttonStyle(.plain).help("הפיכה למשימה עם סימון").accessibilityLabel("הוספת עיגול סימון")
                         }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                        .help("ביטול (Esc)").accessibilityLabel("ביטול")
                     }
                     if saveFailed {
                         Text("לא ניתן לשמור. הטקסט נשאר כאן לתיקון או לניסיון נוסף.")
@@ -65,6 +89,7 @@ struct InlineEditableText: View {
                             .font(.system(size: 9)).foregroundStyle(.secondary)
                     }
                 }
+                .background(OutsideEditorClick(enabled:isVisible,action:clickAway))
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(displayText)
@@ -79,38 +104,83 @@ struct InlineEditableText: View {
                             .font(.system(size: 9)).foregroundStyle(.orange)
                             .accessibilityLabel("שינוי דורש בדיקה")
                             .allowsHitTesting(false)
-                    } else if pending {
-                        Image(systemName: "clock")
-                            .font(.system(size: 8)).foregroundStyle(.secondary)
-                            .accessibilityLabel("ממתין לסנכרון")
-                            .allowsHitTesting(false)
                     }
                 }
                 .contentShape(Rectangle())
+                .taskKeyboardTarget(focusID, enabled: isVisible && (focusID != nil || (editable && singleClick == nil && doubleClick == nil)), fallback: $rowFocused)
+                .onKeyPress(phases:.down) { handleKey($0) }
+                .onAppear {
+                    guard refocusAfterEditing, let focusID, let keyboard else { return }
+                    refocusAfterEditing = false
+                    DispatchQueue.main.async { keyboard.focus.wrappedValue = focusID }
+                }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("עריכה: " + text)
                 .accessibilityIdentifier("עריכה: " + text)
+                .accessibilityValue(pending && !conflict ? "ממתין לסנכרון":"")
                 .gesture(TapGesture(count: 2).exclusively(before: TapGesture(count: 1))
                     .onEnded { result in
                         switch result {
                         case .first:
-                            doubleClick?()
-                        case .second: beginEditing()
+                            if let doubleClick { doubleClick() }
+                            else { beginEditing() }
+                        case .second:
+                            if let singleClick { singleClick() }
+                            else if doubleClick != nil { beginEditing() }
+                            else if editable {
+                                if let focusID, let keyboard { keyboard.focus.wrappedValue = focusID }
+                                else { rowFocused = true }
+                            }
                         }
                     })
                 .accessibilityAction(named: Text("עריכה")) { beginEditing() }
-                .help(editable ? "לחיצה לעריכה; לחיצה כפולה לפעולה הראשית" : "")
+                .accessibilityAction { if let singleClick { singleClick() } else { beginEditing() } }
+                .help(clickHelp)
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
         .multilineTextAlignment(.leading)
         .onAppear {
-            guard !initialized else { return }
+            if initialized {
+                if let session { _ = drafts.activate(session) }
+                return
+            }
             initialized = true
             if startEditing { beginEditing() }
         }
-        .onChange(of: editable) { _, allowed in if !allowed && editing { discard() } }
-        .onChange(of: draft) { _, _ in saveFailed = false }
+        .onDisappear { if let session { drafts.release(session, discard: false) } }
+        .onChange(of: editable) { _, allowed in if !allowed && editing { finishEditing(discardDraft: false) } }
+    }
+
+    private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+        guard isVisible else { return .ignored }
+        if press.key == .return, press.taskModifiers == .shift, let onCreateChild {
+            onCreateChild()
+            return .handled
+        }
+        guard press.taskModifiers.isEmpty else { return .ignored }
+        if press.characters == "\u{8}" || press.characters == "\u{7f}" || press.characters == "\u{f728}" {
+            guard let onDelete else { return .ignored }
+            onDelete()
+            return .handled
+        }
+        switch press.key {
+        case .return:
+            guard editable else { return .ignored }
+            beginEditing()
+        case .space:
+            guard let action = onSpace ?? singleClick else { return .ignored }
+            action()
+        case .leftArrow, .rightArrow:
+            guard let onBranchKey else { return .ignored }
+            onBranchKey(press.key == .leftArrow)
+        case .delete, .deleteForward:
+            guard let onDelete else { return .ignored }
+            onDelete()
+        default:
+            return .ignored
+        }
+        return .handled
     }
 
     private var displayText: String {
@@ -118,38 +188,109 @@ struct InlineEditableText: View {
         text.components(separatedBy: "\n").map { "\u{202B}" + $0 + "\u{202C}" }.joined(separator: "\n")
     }
     private func beginEditing() {
-        guard editable, !editing else { return }
-        baseline = text
-        initialConflict = conflict
-        draft = text
-        sessionSave = save
+        guard editable, !editing, let saved = drafts.begin(context, columnID: columnID) else { return }
+        session = saved
+        baseline = saved.context.row.text
+        initialConflict = saved.context.baseText != nil
+        draft = saved.text
+        sessionConvert = makeCheckable
         saveFailed = false
         editing = true
     }
-    private func commit() {
+    private func updateDraft(_ text: String) {
+        guard text != draft else { return }
+        draft = text
+        saveFailed = false
+        if let session { drafts.update(session, text: text) }
+    }
+    private func saveSession() -> Bool {
+        guard let session else { return false }
+        let saved = edits.saveDraft(session.context, columnID: session.columnID, text: draft, editID: session.id)
+        if saved { onSave?() }
+        return saved
+    }
+    private func commit(restoreFocus: Bool = true) {
         guard editing else { return }
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             saveFailed = true
             return
         }
-        if draft == baseline && !initialConflict { finishEditing(); return }
-        guard let callback = sessionSave, callback(draft) else {
+        if draft == baseline && !initialConflict { finishEditing(restoreFocus:restoreFocus); return }
+        guard saveSession() else {
             saveFailed = true
             return
         }
+        finishEditing(restoreFocus:restoreFocus)
+    }
+    private func submitTask() {
+        guard let onCreateSibling else { commit(); return }
+        guard editing else { return }
+        if context.isNew && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            finishEditing()
+            return
+        }
+        guard !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { saveFailed=true;return }
+        if draft != baseline || initialConflict {
+            guard saveSession() else { saveFailed=true;return }
+        }
+        finishEditing(restoreFocus:false)
+        onCreateSibling()
+    }
+    private func clickAway() {
+        guard editing,isVisible else { return }
+        if draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || draft==baseline {
+            finishEditing(restoreFocus:false)
+            return
+        }
+        commit(restoreFocus:false)
+    }
+    private func convertToTask() {
+        guard editing,let callback=sessionConvert,let session else { return }
+        guard !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,callback(draft,session.id) else { saveFailed=true; return }
         finishEditing()
     }
     private func discard() {
         finishEditing()
-        onCancel?()
     }
-    private func finishEditing() {
+    private func finishEditing(discardDraft: Bool = true, restoreFocus: Bool = true) {
+        if let session { drafts.release(session, discard: discardDraft) }
+        refocusAfterEditing = restoreFocus && discardDraft && focusID != nil
         editing = false
-        sessionSave = nil
+        session = nil
+        sessionConvert = nil
         saveFailed = false
         draft = ""
         baseline = ""
+        onFinish?()
     }
+}
+
+/// Observe an outside click without consuming it, so the clicked control still works.
+private struct OutsideEditorClick:NSViewRepresentable {
+    let enabled:Bool
+    let action:()->Void
+    final class Region:NSView {
+        var enabled=false
+        var action:(()->Void)?
+        private var token:Any?
+        override func hitTest(_ point:NSPoint)->NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let token { NSEvent.removeMonitor(token); self.token=nil }
+            guard let window else { return }
+            token=NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.rightMouseDown]) { [weak self, weak window] event in
+                guard let self,let window,self.enabled,event.window===window,
+                      !self.bounds.contains(self.convert(event.locationInWindow,from:nil)),
+                      (window.firstResponder as? NSTextView)?.hasMarkedText() != true else { return event }
+                DispatchQueue.main.async { [weak self] in if self?.enabled == true { self?.action?() } }
+                return event
+            }
+        }
+        func stop() { if let token { NSEvent.removeMonitor(token);self.token=nil } }
+    }
+    func makeNSView(context:Context)->Region { Region() }
+    func updateNSView(_ view:Region,context:Context) { view.enabled=enabled;view.action=action }
+    static func dismantleNSView(_ view:Region,coordinator:()) { view.stop() }
 }
 
 /// AppKit field supplies actual right-to-left writing direction and physical
@@ -197,7 +338,7 @@ private struct InlineRTLTextField: NSViewRepresentable {
         }
         func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
             guard parent.isVisible else { return true }
-            if selector == #selector(NSResponder.insertNewline(_:)) {
+            if selector == #selector(NSResponder.insertNewline(_:)) || selector == NSSelectorFromString("insertNewlineIgnoringFieldEditor:") {
                 // Let the input method finish composition before treating Return
                 // as a save command (important for multilingual keyboard input).
                 if textView.hasMarkedText() { return false }

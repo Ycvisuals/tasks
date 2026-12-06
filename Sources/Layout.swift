@@ -1,6 +1,24 @@
 import Foundation
 import SwiftUI
 
+enum BoardDensity: String, Codable {
+    case compact, spacious
+    func spacing(_ compact: CGFloat, _ spacious: CGFloat) -> CGFloat {
+        self == .compact ? compact : spacious
+    }
+}
+
+private struct BoardDensityKey: EnvironmentKey {
+    static let defaultValue = BoardDensity.compact
+}
+
+extension EnvironmentValues {
+    var boardDensity: BoardDensity {
+        get { self[BoardDensityKey.self] }
+        set { self[BoardDensityKey.self] = newValue }
+    }
+}
+
 struct ColumnGroup: Codable, Equatable, Identifiable {
     var id: String
     var kind: String
@@ -10,17 +28,52 @@ struct ColumnGroup: Codable, Equatable, Identifiable {
         self.id = id; self.kind = kind; self.columnIDs = ids; self.activeColumnID = ids.first
     }
 }
+struct TaskPin:Codable,Equatable,Hashable,Identifiable {
+    let listID:String
+    let taskID:String
+    var id:String { listID+"/"+taskID }
+}
 struct BoardLayout: Codable, Equatable {
     var schemaVersion = 1
+    var density: BoardDensity? = nil
     var groups: [ColumnGroup] = []
     var pinned = true
     var selectedTaskListID: String? = nil
     var openTaskListIDs: [String]? = nil
     var collapsedPaneIDs: Set<String>? = nil
     var normalWindowConfigured: Bool? = nil
-    func visibleTaskLists(_ available: [String]) -> [String] {
-        var seen = Set<String>()
-        return available.filter { seen.insert($0).inserted }
+    var edgeDockEnabled:Bool? = nil
+    var automaticTiling:Bool? = nil
+    var edgeDockWidth:Double? = nil
+    var taskPins:[TaskPin]? = nil
+    func isPinned(_ pin:TaskPin)->Bool { taskPins?.contains(pin) ?? false }
+    mutating func togglePinned(_ pin:TaskPin) {
+        var pins=taskPins ?? []
+        if pins.contains(pin) { pins.removeAll { $0==pin } }
+        else { pins.append(pin) }
+        taskPins=pins.isEmpty ? nil:pins
+    }
+    var presentationOrder: [String:[String]]? = nil
+    func ordered(_ available:[String],scope:String)->[String] {
+        let valid=Set(available)
+        var seen=Set<String>()
+        let preferred=(presentationOrder?[scope] ?? []).filter { valid.contains($0) && seen.insert($0).inserted }
+        return preferred+available.filter { seen.insert($0).inserted }
+    }
+    func visibleTaskLists(_ available:[String])->[String] { ordered(available,scope:"task-lists") }
+    mutating func reorder(_ source:String,before destination:String,available:[String],scope:String)->Bool {
+        placeRelative(source,target:destination,after:false,available:available,scope:scope)
+    }
+    mutating func placeRelative(_ source:String,target:String,after:Bool,available:[String],scope:String)->Bool {
+        var order=ordered(available,scope:scope)
+        guard source != target,order.contains(source),order.contains(target) else { return false }
+        order.removeAll { $0==source }
+        guard let index=order.firstIndex(of:target) else { return false }
+        order.insert(source,at:index+(after ? 1:0))
+        var all=presentationOrder ?? [:]
+        all[scope]=order
+        presentationOrder=all
+        return true
     }
     func isPaneCollapsed(_ id: String) -> Bool { collapsedPaneIDs?.contains(id) ?? false }
     mutating func togglePane(_ id: String) {
@@ -87,15 +140,41 @@ struct BoardLayout: Codable, Equatable {
 @MainActor final class LayoutStore: ObservableObject {
     @Published var model: BoardLayout
     let url: URL
+    weak var undo: BoardUndo?
     init(url: URL = root.appendingPathComponent("layout.json")) {
         self.url = url
         if let data = try? Data(contentsOf:url), let value = try? JSONDecoder().decode(BoardLayout.self,from:data), value.schemaVersion == 1 { model = value }
         else { model = BoardLayout() }
     }
-    func update(_ change: (inout BoardLayout) -> Void) {
-        var next = model; change(&next)
-        guard next != model else { return }
-        model = next; save()
+    @discardableResult func update(undoName: String? = nil, _ change: (inout BoardLayout) -> Void) -> Bool {
+        let before = model
+        var next = before
+        change(&next)
+        guard next != before else { return true }
+        do {
+            try JSONEncoder().encode(next).write(to: url, options: .atomic)
+        } catch { return false }
+        model = next
+        if let undoName {
+            undo?.register(undoName) { [weak self] in
+                guard let self else { return false }
+                let changedOrder = before.presentationOrder != next.presentationOrder
+                let changedPins = before.taskPins != next.taskPins
+                let changedGroups = before.groups != next.groups
+                guard !changedOrder || self.model.presentationOrder == next.presentationOrder,
+                      !changedPins || self.model.taskPins == next.taskPins,
+                      !changedGroups || self.model.groups == next.groups else { return false }
+                return self.update {
+                    if changedOrder { $0.presentationOrder = before.presentationOrder }
+                    if changedPins { $0.taskPins = before.taskPins }
+                    if changedGroups { $0.groups = before.groups }
+                }
+            }
+        }
+        return true
+    }
+    func toggleTaskPin(_ pin: TaskPin) {
+        update(undoName: "נעיצה") { $0.togglePinned(pin) }
     }
     func save() {
         if let data = try? JSONEncoder().encode(model) { try? data.write(to:url,options:.atomic) }
@@ -147,6 +226,20 @@ func runLayoutTests() throws {
     try check(taskLayout.isPaneCollapsed("list:personal") && !taskLayout.pinned && taskLayout.visibleTaskLists(available)==available,"fold persists without hiding heading or affecting pin")
     taskLayout.togglePane("list:personal")
     try check(!taskLayout.isPaneCollapsed("list:personal"),"unfold reverses the display preference")
+    try check(taskLayout.reorder("errands",before:"office",available:available,scope:"task-lists"),"list reorder")
+    try check(taskLayout.visibleTaskLists(available+["new"])==["errands","office","personal","automation","new"],"stable local order appends new lists")
+    try check(!taskLayout.reorder("missing",before:"office",available:available,scope:"task-lists"),"reject foreign source")
+    taskLayout=try JSONDecoder().decode(BoardLayout.self,from:JSONEncoder().encode(taskLayout))
+    try check(taskLayout.visibleTaskLists(available).first=="errands","presentation order persists")
+    let pinA=TaskPin(listID:"office",taskID:"same")
+    let pinB=TaskPin(listID:"personal",taskID:"same")
+    taskLayout.togglePinned(pinA);taskLayout.togglePinned(pinB)
+    taskLayout=try JSONDecoder().decode(BoardLayout.self,from:JSONEncoder().encode(taskLayout))
+    try check(taskLayout.taskPins==[pinA,pinB],"pins persist independently across lists")
+    taskLayout.togglePinned(pinA)
+    try check(!taskLayout.isPinned(pinA) && taskLayout.isPinned(pinB),"only chosen pin is removed")
+    try check(taskLayout.placeRelative("errands",target:"automation",after:true,available:available,scope:"task-lists"),"drag downward after the final list")
+    try check(taskLayout.visibleTaskLists(available).last=="errands","dropping after a list saves the new order")
     try runPageTaskTreeTests()
     print("PASS 14 layout tests: reorder, stack, vertical grouping, persistence, sync, detach, removals, self drop, duplicate guard, group reorder")
 }
