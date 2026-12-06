@@ -37,7 +37,7 @@ def read_outbox(root):
             for name in required:
                 if not isinstance(e.get(name),str) or not e[name].strip(): raise ValueError('missing '+name)
             if target in ('pageList','columnTitle') and op!='rename': raise ValueError('title edit requires rename')
-            if target=='pageTask' and op not in ('replace','add','setCompleted','makeCheckable','delete','undoDelete'): raise ValueError('invalid task operation')
+            if target=='pageTask' and op not in ('replace','add','setCompleted','makeCheckable','delete','undoDelete','move'): raise ValueError('invalid task operation')
             if op in ('delete','undoDelete') and type(e.get('baseCompleted')) is not bool: raise ValueError('delete/undo requires original completion')
             if op=='setCompleted':
                 if type(e.get('completed')) is not bool or type(e.get('baseCompleted')) is not bool: raise ValueError('checkbox values must be booleans')
@@ -53,6 +53,26 @@ def read_outbox(root):
                 if target!='pageTask' or op!='add' or e[reference]==e['rowID']: raise ValueError('invalid placement for new task')
                 try: uuid.UUID(e[reference])
                 except (ValueError,TypeError,AttributeError): raise ValueError('invalid '+reference)
+            if op=='move':
+                placement=e.get('move')
+                if not isinstance(placement,dict) or not set(placement)<={'destinationListID','sourceParentID','parentID','beforeID','branchIDs'}:
+                    raise ValueError('invalid task move')
+                rows=placement.get('branchIDs')
+                if not isinstance(rows,list) or not 1<=len(rows)<=100 or not all(isinstance(r,str) for r in rows):
+                    raise ValueError('invalid task move branch')
+                destination=placement.get('destinationListID')
+                anchors=[placement[name] for name in ('sourceParentID','parentID','beforeID') if placement.get(name) is not None]
+                try:
+                    for value in [e['listID'],destination,*rows,*anchors]:
+                        uuid.UUID(value)
+                except (ValueError,TypeError,AttributeError):
+                    raise ValueError('invalid task move identity')
+                same_parent=placement.get('parentID')==placement.get('sourceParentID')
+                if ((destination==e['listID'] and same_parent) or e['rowID'] not in rows
+                        or len(set(rows))!=len(rows) or set(rows).intersection(anchors)):
+                    raise ValueError('invalid task move placement')
+            elif e.get('move') is not None:
+                raise ValueError('unexpected task move placement')
             if target.startswith('page'):
                 value=e.get('basePageHash')
                 if not isinstance(value,str) or len(value)!=64 or any(c not in '0123456789abcdef' for c in value): raise ValueError('basePageHash required')
@@ -90,7 +110,7 @@ def read_acks(root):
 
 def edit_key(e):
     target=e.get('target','legacy')
-    field='completed' if e.get('operation')=='setCompleted' else 'text'
+    field={'setCompleted':'completed','move':'placement'}.get(e.get('operation'),'text')
     if target=='pageList': return (target,e.get('listID'),'title')
     if target=='pageTask': return (target,e.get('listID'),e.get('rowID'),field)
     if target=='columnTitle': return (target,e.get('columnID'),'title')

@@ -727,6 +727,8 @@ struct CompactBoard: View {
     @State private var draggingList: String?
     @State private var listDrop: DirectDrop?
     @State private var measuredLists:[String:CGRect]=[:]
+    @State private var taskDropTarget: String?
+    @State private var taskMoveFailure: String?
     @State private var dropTarget: String?
     @State private var showDropChoice = false
     @State private var taskQuery=""
@@ -821,6 +823,38 @@ struct CompactBoard: View {
         guard let hit else { return }
         layout.update(undoName:"סידור רשימות") { _=$0.placeRelative(source,target:hit.id,after:hit.after,available:available,scope:"task-lists") }
     }
+    func transferTask(_ task:PageTask,from list:PageTaskList,value:DragGesture.Value,finished:Bool) -> Bool {
+        let destination=taskDropList(at:value.location,source:list.id,frames:measuredLists)
+        let movable=task.checkable != false && !task.conflict && store.snapshot?.taskPage != nil
+        if !finished {
+            taskDropTarget=movable ? destination:nil
+            return destination != nil
+        }
+        taskDropTarget=nil
+        guard let destination else { return false }
+        guard movable,let snapshot=store.snapshot else { return true }
+        let ids=Set(PageTaskTree(list.items).branch(task.id,in:list.items).map(\.id))
+        if drafts.hasTaskDraft(in:list.id,affecting:ids) {
+            taskMoveFailure="יש לסיים את העריכה או לשמור את הטיוטה לפני העברת הענף."
+            return true
+        }
+        guard edits.moveTask(task.id,from:list.id,to:destination,snapshot:snapshot,currentSnapshot:{ [weak store] in store?.snapshot }) else {
+            taskMoveFailure=edits.error ?? "הרשימה או המשימה השתנתה. אפשר לנסות שוב אחרי שהנתונים יתעדכנו."
+            return true
+        }
+        let rows=edits.lists(snapshot.taskLists ?? [],revision:snapshot.revision)
+            .first(where:{$0.id==destination})?.items ?? []
+        let roots=rows.filter { $0.parentID==nil && !$0.missingSource }.map(\.id)
+        layout.update { model in
+            if model.isPaneCollapsed("list:"+destination) { model.togglePane("list:"+destination) }
+            let scope=TaskPresentationDrag.scope(listID:destination,parentID:nil)
+            if model.presentationOrder?[scope] != nil,
+               let first=model.ordered(roots,scope:scope).first(where:{$0 != task.id}) {
+                _=model.reorder(task.id,before:first,available:roots,scope:scope)
+            }
+        }
+        return true
+    }
     @ViewBuilder func card(_ id: String, snapshot: Snapshot, compressed: Bool = false) -> some View {
         if let column = snapshot.columns.first(where: { $0.id == id }) {
             if id=="tasks", let lists=snapshot.taskLists,!lists.isEmpty {
@@ -829,7 +863,10 @@ struct CompactBoard: View {
                     ForEach(allLists,id:\.self) { listID in
                         PageTasksCard(column:column,snapshot:snapshot,layout:layout,edits:edits,listDrag:{ value,finished in
                             moveTaskList(listID,value:value,finished:finished,available:lists.map(\.id))
-                        },detach:{ layout.update { $0.move(id,before:nil) } },listID:listID,search:taskSearch,addRequest:taskAddRequest,addSibling:requestSibling)
+                        },moveAcrossLists:{ task,list,value,finished in
+                            transferTask(task,from:list,value:value,finished:finished)
+                        },currentSnapshot:{ [weak store] in store?.snapshot },
+                        detach:{ layout.update { $0.move(id,before:nil) } },listID:listID,search:taskSearch,addRequest:taskAddRequest,addSibling:requestSibling)
                         .background {
                             GeometryReader { g in
                                 Color.clear.preference(key:DirectDragFrames.self,value:[listID:g.frame(in:.named("widget-task-lists"))])
@@ -838,6 +875,12 @@ struct CompactBoard: View {
                         .overlay(alignment:listDrop?.after==true ? .bottom:.top) {
                             if listDrop?.id==listID && draggingList != listID {
                                 Rectangle().fill(mint).frame(height:1.5).allowsHitTesting(false)
+                            }
+                        }
+                        .overlay {
+                            if taskDropTarget==listID {
+                                RoundedRectangle(cornerRadius:12).strokeBorder(mint,lineWidth:1.5)
+                                    .allowsHitTesting(false).accessibilityHidden(true)
                             }
                         }
                     }
@@ -1124,6 +1167,10 @@ struct CompactBoard: View {
             }
         }
         .environment(\.layoutDirection,.rightToLeft).multilineTextAlignment(.leading).preferredColorScheme(.dark)
+        .alert("המשימה לא הועברה",isPresented:Binding(
+            get:{ taskMoveFailure != nil },set:{ if !$0 { taskMoveFailure=nil } })) {
+            Button("אישור",role:.cancel) { taskMoveFailure=nil }
+        } message: { Text(taskMoveFailure ?? "") }
         .onReceive(store.$snapshot) { value in if let value { layout.reconcile(value.columns.map(\.id)) } }
         .confirmationDialog("איך לסדר את הנושאים?",isPresented:$showDropChoice,titleVisibility:.visible) {
             Button("הזזה לפני העמודה") { finish("move") }

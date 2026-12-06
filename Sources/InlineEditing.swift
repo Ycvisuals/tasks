@@ -17,6 +17,9 @@ struct InlineEditableText: View {
     var onFinish: (() -> Void)? = nil
     var onCreateChild: (() -> Void)? = nil
     var onCreateSibling: (() -> Void)? = nil
+    var onIndent: (() -> Bool)? = nil
+    var draftIndentTarget: String? = nil
+    var onDraftIndented: ((String) -> Void)? = nil
     var onSave: (() -> Void)? = nil
     var makeCheckable: ((String, String) -> Bool)? = nil
     var focusID: TaskFocusID? = nil
@@ -46,7 +49,7 @@ struct InlineEditableText: View {
         guard editable else { return "" }
         if singleClick != nil { return "לחיצה לקיפול או לפתיחה; לחיצה כפולה לשינוי שם" }
         if doubleClick != nil { return "לחיצה לעריכה; לחיצה כפולה לפעולה הראשית" }
-        return "לחיצה כפולה לעריכה"
+        return onIndent == nil ? "לחיצה כפולה לעריכה":"לחיצה כפולה לעריכה · Tab לתת־משימה"
     }
     private var nativeWeight: NSFont.Weight {
         if weight == .bold || weight == .heavy || weight == .black { return .bold }
@@ -64,10 +67,11 @@ struct InlineEditableText: View {
                         let value = Binding(get: { draft }, set: updateDraft)
                         if context.target == "pageTask" {
                             RTLTextEditor(text: value, compact: true, size: size * scale, weight: nativeWeight,
-                                          isVisible: isVisible, submit: submitTask, cancel: discard)
+                                          isVisible: isVisible, submit: submitTask, cancel: discard, indent: indent)
                                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
                                 .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(mint.opacity(0.55)).allowsHitTesting(false))
-                                .help("Enter למשימה הבאה · Shift+Enter לשורה חדשה · Esc לביטול")
+                                .help("Enter למשימה הבאה · Shift+Enter לשורה חדשה · Esc לביטול" +
+                                      (onIndent != nil || draftIndentTarget != nil ? " · Tab לתת־משימה":""))
                                 .accessibilityLabel("עריכת טקסט")
                         } else {
                             InlineRTLTextField(text: value, size: size * scale, weight: nativeWeight, isVisible: isVisible,
@@ -165,6 +169,8 @@ struct InlineEditableText: View {
             return .handled
         }
         switch press.key {
+        case .tab:
+            return indent() ? .handled:.ignored
         case .return:
             guard editable else { return .ignored }
             beginEditing()
@@ -202,6 +208,20 @@ struct InlineEditableText: View {
         draft = text
         saveFailed = false
         if let session { drafts.update(session, text: text) }
+    }
+    private func indent() -> Bool {
+        if let current=session,current.context.isNew {
+            guard let parent=draftIndentTarget,let onDraftIndented,current.context.parentID != parent else { return false }
+            var context=current.context
+            context.parentID=parent
+            context.afterID=nil
+            let next=LocalDraft(id:current.id,columnID:current.columnID,context:context,text:draft)
+            drafts.update(next,text:draft)
+            session=next
+            onDraftIndented(parent)
+            return true
+        }
+        return onIndent?() ?? false
     }
     private func saveSession() -> Bool {
         guard let session else { return false }

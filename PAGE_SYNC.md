@@ -26,6 +26,7 @@ Outbox schemaVersion 2 accepts existing v1 edits unchanged alongside new records
 | --- | --- | --- |
 | pageTask | replace | listID,rowID,basePageHash,baseText,text |
 | pageTask | add | listID,rowID (new UUID),basePageHash,text,parentID?,afterID?; baseText absent/null |
+| pageTask | move | listID,rowID,basePageHash,baseText,move |
 | pageTask | setCompleted | listID,rowID,basePageHash,baseCompleted,completed |
 | pageList | rename | listID,basePageHash,baseText,text |
 | columnTitle | rename | columnID,baseText,text |
@@ -116,3 +117,7 @@ Cmd+Z can queue a `pageTask/undoDelete` tied to the exact original deletion ID. 
 A deliberate widget add under a parent uses `pageTask/add` with `parentID` and a new child ID. Include pending parent predecessors in the same transaction if required. The planner writes into that exact parent's existing unordered list, or creates one after its label, with no change to sibling content or IDs. A missing or ambiguous parent is a conflict, never a new root task. The ordinary expected-hash operation and exact readback govern the write. Branch collapse remains a local view preference and never changes Page content.
 
 Enter in a task editor queues the current text and opens a sibling. The sibling addition carries `afterID` and, when nested, the same `parentID`. Prepare pending edits to the anchor in sequence with the addition. The planner inserts after the anchor's complete list item and reports a conflict if the anchor can no longer be verified under the requested parent. Shift+Enter stays within the current label.
+
+### Moving a task branch
+
+Dragging a task to another list and pressing Tab to nest it both queue a branch move. The move records the destination list, exact branch IDs, and relevant parent and sibling anchors. The bridge checks the identities and preserves the existing row markup and links. Undo queues the reverse move under the same source checks.

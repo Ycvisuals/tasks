@@ -140,6 +140,84 @@ def public_lists(model):
 def key(edit): return (edit.get('target'),edit.get('listID'),edit.get('rowID') if edit.get('target')=='pageTask' else None)
 def patch(raw,span,replacement): return raw[:span[0]]+replacement+raw[span[1]:]
 
+def move_references(edit):
+    move=edit.get('move',{})
+    anchors={move.get(name) for name in ('parentID','beforeID','sourceParentID') if move.get(name)}
+    return set(move.get('branchIDs',[])) | anchors
+
+def move_task(raw,model,column,row,edit):
+    placement=edit['move']
+    destination=next((item for item in model['lists'] if item['id']==placement['destinationListID']),None)
+    if (destination is None or row is None or not row['checkable']
+            or row['text']!=edit['baseText'] or row.get('parentID')!=placement.get('sourceParentID')):
+        return None
+    parent_id=placement.get('parentID')
+    before_id=placement.get('beforeID')
+    if destination is column and parent_id==row.get('parentID'):
+        return None
+    start=row['startTagSpan'][0]
+    end=row.get('siblingInsert',row['deleteSpan'][1])
+    branch=[item for item in column['items'] if start<=item['startTagSpan'][0]<end]
+    branch_ids={item['id'] for item in branch}
+    siblings=[item for item in destination['items'] if item['id'] not in branch_ids]
+    if branch_ids!=set(placement['branchIDs']) or len(siblings)+len(branch)>100:
+        return None
+    if destination is not column and len(siblings)!=len(destination['items']):
+        return None
+    parent=next((item for item in siblings if item['id']==parent_id),None)
+    anchor=next((item for item in siblings if item['id']==before_id),None)
+    if parent_id and parent is None:
+        return None
+    if before_id:
+        if anchor is None or anchor.get('parentID')!=parent_id or 'siblingInsert' not in anchor:
+            return None
+        where=anchor['startTagSpan'][0]
+        wrapper=False
+    elif parent or destination is column:
+        last_sibling=next((item for item in reversed(siblings) if item.get('parentID')==parent_id),None)
+        if last_sibling and 'siblingInsert' in last_sibling:
+            where=last_sibling['siblingInsert']
+            wrapper=False
+        elif parent and 'childInsert' in parent:
+            where,wrapper=parent['childInsert']
+        elif parent is None:
+            where=destination['cellSpan'][1]
+            wrapper=True
+        else:
+            return None
+    else:
+        where=destination['cellSpan'][1]
+        wrapper=True
+
+    # Move the existing HTML rather than reconstructing labels, links or nested rows.
+    if row['deleteSpan'][0]<where<row['deleteSpan'][1]:
+        return None
+    fragment=raw[start:end]
+    inserted='<ul data-spread="true">'+fragment+'</ul>' if wrapper else fragment
+    next_raw=raw
+    patches=[(row['deleteSpan'],''),([where,where],inserted)]
+    for span,replacement in sorted(patches,key=lambda entry:entry[0],reverse=True):
+        next_raw=patch(next_raw,span,replacement)
+
+    expected=public_lists(model)
+    source_rows=expected[model['lists'].index(column)]['items']
+    destination_rows=expected[model['lists'].index(destination)]['items']
+    slot=sum(item['startTagSpan'][0]<where for item in siblings)
+    moved=[item for item in source_rows if item['id'] in branch_ids]
+    source_rows[:]=[item for item in source_rows if item['id'] not in branch_ids]
+    if parent_id:
+        moved[0]['parentID']=parent_id
+    else:
+        moved[0].pop('parentID',None)
+    destination_rows[slot:slot]=moved
+    try:
+        next_model=parse_table(next_raw,{'lists':expected},trust_positions=True)
+    except ValueError:
+        return None
+    if public_lists(next_model)!=expected:
+        return None
+    return next_raw,next_model
+
 def plan(source,previous,selected,cancelled=(),restore=None):
     raw=source['markdown']; model=parse_table(raw,previous); results=[]; failed=set()
     restoration=restore or {}
@@ -159,6 +237,14 @@ def plan(source,previous,selected,cancelled=(),restore=None):
                 elif column['title']!=e['baseText']: note='List title changed on the Page.'
                 elif column['titleSpan'] is None: note='Rich title requires editing on the Page.'
                 else: replacement=escape(e['text']); span=column['titleSpan']
+            elif op=='move':
+                note='The task branch or its destination changed; nothing moved.'
+                references=move_references(e)
+                if not any(failed_key[2] in references for failed_key in failed):
+                    moved=move_task(raw,model,column,row,e)
+                    if moved is not None:
+                        raw,model=moved
+                        status='applied'; note='Moved the task branch.'
             elif op=='add':
                 if row: note='Row ID already exists; reconcile the original transaction.'
                 elif len(column['items'])>=100: note='List already contains 100 rows.'
@@ -285,7 +371,15 @@ def prepare(page_read,edit_ids,expected,root=publish.ROOT):
             if e['operation']!='setCompleted': text_value(e['text'],120 if e['target']=='pageList' else 2000,multiline=e['target']=='pageTask')
             prerequisite={(e['target'],e['listID'],e[field]) for field in ('parentID','afterID') if e.get(field)}
             prerequisite.add(key(e))
-            if any(p['sequence']<e['sequence'] and key(p) in prerequisite and p['id'] not in done and p['id'] not in requested for p in outbox): raise ValueError('include all pending target predecessors')
+            related={value for value in (e.get('rowID'),e.get('parentID'),e.get('afterID')) if value}
+            places=move_references(e)
+            for prior in outbox:
+                if prior['sequence']>=e['sequence'] or prior['id'] in done or prior['id'] in requested:
+                    continue
+                if (key(prior) in prerequisite
+                        or prior.get('target')=='pageTask' and prior['rowID'] in places
+                        or prior['operation']=='move' and set(prior['move']['branchIDs']).intersection(related | places)):
+                    raise ValueError('include all pending target predecessors')
         previous=edits.read_json(root/STATE,None)
         if previous and (previous.get('pageID')!=PAGE_ID or previous.get('blockID')!=BLOCK_ID): raise ValueError('wrong mapping manifest')
         proposal=plan(source,(previous or {}).get('model'),selected,cancelled,restore)

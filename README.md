@@ -1,6 +1,6 @@
 # Batsad for Mac
 
-Native Hebrew and right-to-left task, property, and news dashboard for Apple Silicon Macs. This source package builds Batsad 0.9.7 (build 45).
+Native Hebrew and right-to-left task, property, and news dashboard for Apple Silicon Macs. This source package builds Batsad 0.9.9 (build 47).
 
 ## Run the demo
 
@@ -17,7 +17,7 @@ The build produces an ad-hoc signed Mac app. The tracked snapshot and test fixtu
 
 ## The dashboard
 
-- Four task lists with nested checkboxes, drag ordering, local pins, keyboard navigation, draft recovery, and search that shows list and parent context.
+- Four task lists with nested checkboxes, drag ordering within and between lists, local pins, keyboard navigation, draft recovery, and search with list and parent context. Press Tab in a task row to nest it under the preceding task.
 - A right-edge dock that can collapse to a strip. Optional adjacent-window resizing requires macOS Accessibility permission.
 - In-line property editing, sale and rental groups, and queued Notion sync for authorized updates.
 - The same ordered AI morning edition as the chat, with available publisher images in the first three slots. The Israel and World tab is separate.

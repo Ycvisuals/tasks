@@ -15,7 +15,7 @@ struct WorkStage: Codable, Identifiable {
 }
 struct LocalEdit: Codable, Identifiable {
     let id: String
-    let sequence: Int
+    var sequence: Int
     let columnID: String
     let rowID: String
     let operation: String
@@ -34,6 +34,7 @@ struct LocalEdit: Codable, Identifiable {
     var restoredTask: PageTask? = nil
     var restoredIndex: Int? = nil
     var afterID: String? = nil
+    var move: PageTaskMove? = nil
 }
 struct EditOutbox: Codable {
     var schemaVersion = 1
@@ -138,7 +139,9 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             guard [1,2].contains(latest.schemaVersion) else { throw NSError(domain:"Edits",code:2) }
             if latest.edits.contains(where: { $0.id == edit.id }) { return true }
             latest.schemaVersion=2; latest.revision += 1
-            latest.edits.append(LocalEdit(id:edit.id,sequence:latest.revision,columnID:edit.columnID,rowID:edit.rowID,operation:edit.operation,section:edit.section,baseText:edit.baseText,text:edit.text,createdAt:edit.createdAt,baseSnapshotRevision:edit.baseSnapshotRevision,target:edit.target,listID:edit.listID,baseCompleted:edit.baseCompleted,completed:edit.completed,basePageHash:edit.basePageHash,parentID:edit.parentID,undoDeleteID:edit.undoDeleteID,restoredTask:edit.restoredTask,restoredIndex:edit.restoredIndex,afterID:edit.afterID))
+            var queued=edit
+            queued.sequence=latest.revision
+            latest.edits.append(queued)
             try editEncoder().encode(latest).write(to:outboxURL,options:.atomic)
             outbox=latest;error=nil;return true
         } catch { self.error="השמירה לא הצליחה. העריכה לא נשלחה.";return false }
@@ -146,7 +149,10 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
     func pending(target:String,revision:Int) -> [LocalEdit] {
         let acks=Dictionary(acknowledgements.acknowledgements.map { ($0.editID,$0) },uniquingKeysWith:{ _,n in n })
         let selected=outbox.edits.filter { $0.target==target }
-        func key(_ e:LocalEdit)->String { (e.listID ?? e.columnID)+"/"+e.rowID+"/"+(e.operation=="setCompleted" ? "completed":"text") }
+        func key(_ e:LocalEdit)->String {
+            let field=["setCompleted":"completed","move":"placement"][e.operation] ?? "text"
+            return (e.listID ?? e.columnID)+"/"+e.rowID+"/"+field
+        }
         var through:[String:Int]=[:]
         for e in selected { if let a=acks[e.id],a.status=="applied",revision>=a.snapshotRevision { through[key(e)]=max(through[key(e)] ?? 0,e.sequence) } }
         return selected.filter { edit in
@@ -159,13 +165,21 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
         var lists=source
         let listEdits=pending(target:"pageList",revision:revision)
         let taskEdits=pending(target:"pageTask",revision:revision)
-        for e in listEdits+taskEdits {
+        for e in listEdits+taskEdits.filter({ $0.operation != "move" }) {
             if let id=e.listID,!lists.contains(where:{ $0.id==id }) { lists.append(PageTaskList(id:id,title:"עריכות שמורות · מקור שהשתנה",items:[])) }
         }
         for e in listEdits { if let i=lists.firstIndex(where:{ $0.id==e.listID }) { lists[i].title=e.text } }
         let reversedDeletes = Set(taskEdits.filter { $0.operation == "undoDelete" && !isConflict($0.id) }.compactMap(\.undoDeleteID))
         for e in taskEdits {
             guard let i=lists.firstIndex(where:{ $0.id==e.listID }) else { continue }
+            if e.operation=="move" {
+                if !isConflict(e.id) {
+                    _ = e.move?.apply(rowID:e.rowID,sourceIndex:i,to:&lists)
+                } else if let row=lists[i].items.firstIndex(where:{$0.id==e.rowID}) {
+                    lists[i].items[row].conflict=true
+                }
+                continue
+            }
             if e.operation == "delete" && reversedDeletes.contains(e.id) { continue }
             if e.operation=="delete" && !isConflict(e.id) {
                 lists[i].items.removeAll { $0.id==e.rowID }
@@ -182,6 +196,8 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
                 continue
             }
             if !lists[i].items.contains(where:{ $0.id==e.rowID }) {
+                // The snapshot may show a move before its acknowledgements arrive.
+                if lists.contains(where:{ $0.id != e.listID && $0.items.contains(where:{ $0.id==e.rowID && !$0.missingSource }) }) { continue }
                 let new=PageTask(id:e.rowID,text:e.operation=="setCompleted" ? e.text:e.baseText ?? e.text,completed:e.baseCompleted ?? false,parentID:e.parentID,pending:true,conflict:e.operation != "add",missingSource:e.operation != "add")
                 let rows=lists[i].items
                 if let after=e.afterID, let anchor=rows.first(where:{$0.id==after}), anchor.parentID==e.parentID,
@@ -231,6 +247,43 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
         guard task.checkable==false,!task.missingSource,let pageHash,Self.validTaskText(clean) else { return false }
         return append(LocalEdit(id:editID,sequence:0,columnID:"tasks",rowID:task.id,operation:"makeCheckable",
             section:"current",baseText:task.text,text:clean,createdAt:Date(),baseSnapshotRevision:revision,target:"pageTask",listID:listID,basePageHash:pageHash))
+    }
+    func moveTask(_ id:String,from sourceID:String,to destinationID:String,under parentID:String?=nil,snapshot:Snapshot,
+                  currentSnapshot:@escaping ()->Snapshot?) -> Bool {
+        let displayed=lists(snapshot.taskLists ?? [],revision:snapshot.revision)
+        guard let source=displayed.first(where:{$0.id==sourceID}),
+              let task=source.items.first(where:{$0.id==id}),
+              let destination=displayed.first(where:{$0.id==destinationID}) else { return false }
+        let siblings=source.items.filter { $0.parentID==task.parentID && !$0.missingSource }
+        let originalNext=siblings.drop(while:{$0.id != id}).dropFirst().first?.id
+        let firstRoot=destination.items.first(where:{$0.parentID==nil && !$0.missingSource})?.id
+        guard enqueueMove(task,from:sourceID,to:destinationID,parentID:parentID,beforeID:parentID==nil ? firstRoot:nil,
+                          snapshot:snapshot,displayed:displayed) else { return false }
+        undo?.register(sourceID==destinationID ? "הזחת משימה":"העברת משימה") { [weak self] in
+            guard let self,let current=currentSnapshot() else { return false }
+            let lists=self.lists(current.taskLists ?? [],revision:current.revision)
+            guard let currentTask=lists.first(where:{$0.id==destinationID})?.items.first(where:{$0.id==id}),
+                  currentTask.parentID==parentID else { return false }
+            return self.enqueueMove(currentTask,from:destinationID,to:sourceID,parentID:task.parentID,
+                                    beforeID:originalNext,snapshot:current,displayed:lists)
+        }
+        return true
+    }
+    private func enqueueMove(_ task:PageTask,from sourceID:String,to destinationID:String,
+                             parentID:String?,beforeID:String?,snapshot:Snapshot,displayed:[PageTaskList]) -> Bool {
+        guard let hash=snapshot.taskPage?.hash,
+              snapshot.taskLists?.contains(where:{$0.id==destinationID})==true,
+              let index=displayed.firstIndex(where:{$0.id==sourceID}),
+              task.checkable != false,!task.missingSource,!task.conflict else { return false }
+        let rows=displayed[index].items
+        let branch=PageTaskTree(rows).branch(task.id,in:rows)
+        let move=PageTaskMove(destinationListID:destinationID,sourceParentID:task.parentID,
+                              parentID:parentID,beforeID:beforeID,branchIDs:branch.map(\.id))
+        var preview=displayed
+        guard move.apply(rowID:task.id,sourceIndex:index,to:&preview) else { return false }
+        return append(LocalEdit(id:UUID().uuidString,sequence:0,columnID:"tasks",rowID:task.id,
+            operation:"move",section:"current",baseText:task.text,text:task.text,createdAt:Date(),
+            baseSnapshotRevision:snapshot.revision,target:"pageTask",listID:sourceID,basePageHash:hash,move:move))
     }
     func deleteTask(_ task:PageTask,listID:String,snapshot:Snapshot)->Bool {
         guard task.checkable != false,!task.missingSource,!task.pending,let hash=snapshot.taskPage?.hash,
@@ -290,6 +343,7 @@ struct RTLTextEditor: NSViewRepresentable {
     var isVisible=true
     var submit:(()->Void)? = nil
     var cancel:(()->Void)? = nil
+    var indent:(()->Bool)? = nil
     private var font:NSFont { .systemFont(ofSize:size,weight:weight) }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context:Context) -> NSScrollView {
@@ -334,11 +388,15 @@ struct RTLTextEditor: NSViewRepresentable {
             guard !view.hasMarkedText() else { return false }
             if selector == #selector(NSResponder.cancelOperation(_:)),let cancel=parent.cancel { cancel();return true }
             guard let submit=parent.submit else { return false }
-            if parent.compact && selector == #selector(NSResponder.insertTab(_:)) { view.window?.selectNextKeyView(view);return true }
+            let modifiers=NSApp.currentEvent?.modifierFlags.intersection([.shift,.command,.option,.control]) ?? []
+            if parent.compact && selector == #selector(NSResponder.insertTab(_:)) {
+                if modifiers.isEmpty && parent.indent?()==true { return true }
+                view.window?.selectNextKeyView(view)
+                return true
+            }
             if parent.compact && selector == #selector(NSResponder.insertBacktab(_:)) { view.window?.selectPreviousKeyView(view);return true }
             guard selector == #selector(NSResponder.insertNewline(_:)) || selector == #selector(NSResponder.insertLineBreak(_:)) ||
                 selector == NSSelectorFromString("insertNewlineIgnoringFieldEditor:") else { return false }
-            let modifiers=NSApp.currentEvent?.modifierFlags.intersection([.shift,.command,.option,.control]) ?? []
             if modifiers == .shift {
                 view.insertText("\n",replacementRange:view.selectedRange())
                 return true

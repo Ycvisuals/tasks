@@ -3,7 +3,7 @@ from unittest.mock import patch
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 import page_sync as s
-import edits, publish
+import edits, notion_sync, publish
 # Synthetic four-list table; no production Page data.
 def task(text):
     return '<li data-checked="false"><p>'+text+'</p></li>'
@@ -161,6 +161,129 @@ class PageSyncTests(unittest.TestCase):
         after=self.snapshot()['taskLists']
         self.assertEqual(after[0]['items'],before[0]['items'][:1]+before[0]['items'][2:])
         self.assertEqual(before[1:],after[1:])
+
+    def move_fixture(self):
+        markdown=(
+            '| Office | Personal | Errands | Automation |\n'
+            '| - | - | - | - |\n'
+            '| <p>Office note</p><ul data-spread="true"><li><p>Parent heading</p>'
+            '<ul data-spread="true"><li data-checked="false"><p><a href="https://example.org/task">Moved task</a></p>'
+            '<ul><li data-checked="true"><p>Completed child</p></li></ul></li>'
+            '<li data-checked="false"><p>Following sibling</p></li></ul></li></ul>'
+            ' | <ul><li data-checked="false"><p>Destination task</p></li></ul> | <p>Empty note</p> | <p></p> |'
+        )
+        read=self.readback(markdown)
+        self.run_import(read)
+        self.source=s.source_read(read)
+        return read,self.snapshot()['taskLists']
+
+    def transfer(self,lists,from_index,to_index,task,branch,**placement):
+        position={'destinationListID':lists[to_index]['id'],'branchIDs':branch,**placement}
+        if task.get('parentID'):
+            position['sourceParentID']=task['parentID']
+        return self.edit('move',list_index=from_index,rowID=task['id'],
+                         baseText=task['text'],text=task['text'],move=position)
+
+    def test_move_linked_branch_between_lists_keeps_all_ids_and_markup(self):
+        read,before=self.move_fixture()
+        _,original=notion_sync.verified_tasks(self.root,read)
+        notion_rows=[dict(item,url='https://app.notion.com/p/'+uuid.uuid4().hex) for item in original.values()]
+        heading,task,child,sibling=before[0]['items']
+        destination=before[1]['items'][0]
+        transfer=self.transfer(before,0,1,task,[task['id'],child['id']],beforeID=destination['id'])
+        plan=self.prepare(transfer,read=read)
+        self.assertEqual(plan['results'][0]['status'],'applied')
+        raw=plan['operation']['markdown']
+        self.assertEqual(raw.count('https://example.org/task'),1)
+        self.assertIn('<p>Office note</p>',raw)
+        self.commit(plan)
+        after=self.snapshot()['taskLists']
+        self.assertEqual(after[0]['items'],[heading,sibling])
+        self.assertEqual(after[1]['items'],[{k:v for k,v in task.items() if k!='parentID'},child,destination])
+        self.assertEqual(after[2:],before[2:])
+        mirror={'view':notion_sync.TASK_VIEW,'observedAt':publish.stamp(),'pages':[
+            {'start_cursor':None,'result':{'results':notion_rows,'has_more':False}}]}
+        plan=notion_sync.sync_tasks(self.root,{'page':self.readback(raw),'notion':mirror},verify=False)
+        self.assertFalse(plan['create'])
+        self.assertTrue(any(item['properties'].get(notion_sync.LIST)==before[1]['title'] for item in plan['update']))
+
+    def test_undo_move_restores_nested_position_from_an_empty_destination(self):
+        read,before=self.move_fixture()
+        heading,task,child,sibling=before[0]['items']
+        branch=[task['id'],child['id']]
+        transfer=self.transfer(before,0,2,task,branch)
+        plan=self.prepare(transfer,read=read)
+        moved=self.readback(plan['operation']['markdown'])
+        self.commit(plan)
+        after=self.snapshot()['taskLists']
+        moved_task,moved_child=after[2]['items']
+        self.assertNotIn('parentID',moved_task)
+        self.assertEqual(moved_child,child)
+        reverse=self.transfer(after,2,0,moved_task,branch,parentID=heading['id'],beforeID=sibling['id'])
+        plan=self.prepare(reverse,read=moved)
+        self.assertEqual(plan['operation']['markdown'],self.source['markdown'])
+        self.commit(plan)
+        self.assertEqual(self.snapshot()['taskLists'],before)
+
+    def test_move_refuses_concurrent_change_to_the_branch(self):
+        read,before=self.move_fixture()
+        _,task,child,_=before[0]['items']
+        transfer=self.transfer(before,0,1,task,[task['id'],child['id']])
+        changed=self.readback(self.source['markdown'].replace('Completed child</p></li>',
+            'Completed child</p></li><li data-checked="false"><p>Concurrent child</p></li>',1))
+        plan=self.prepare(transfer,read=changed)
+        self.assertIsNone(plan['operation'])
+        self.assertEqual(plan['results'][0]['status'],'conflict')
+
+    def test_indent_within_one_list_keeps_the_branch_and_undo_restores_its_position(self):
+        read,before=self.move_fixture()
+        heading,task,child,parent=before[0]['items']
+        branch=[task['id'],child['id']]
+        indent=self.transfer(before,0,0,task,branch,parentID=parent['id'])
+        plan=self.prepare(indent,read=read)
+        self.assertEqual(plan['results'][0]['status'],'applied')
+        indented=self.readback(plan['operation']['markdown'])
+        self.commit(plan)
+        after=self.snapshot()['taskLists']
+        self.assertEqual(after[0]['items'],[heading,parent,dict(task,parentID=parent['id']),child])
+        self.assertEqual(after[1:],before[1:])
+        reverse=self.transfer(after,0,0,after[0]['items'][2],branch,parentID=heading['id'],beforeID=parent['id'])
+        plan=self.prepare(reverse,read=indented)
+        self.assertEqual(plan['operation']['markdown'],self.source['markdown'])
+        self.commit(plan)
+        self.assertEqual(self.snapshot()['taskLists'],before)
+
+    def test_indent_under_the_preceding_task_then_edit_text(self):
+        read,before=self.move_fixture()
+        _,parent,_,task=before[0]['items']
+        indent=self.transfer(before,0,0,task,[task['id']],parentID=parent['id'])
+        rename=self.edit('replace',row_index=3,text='Edited during indentation')
+        with self.assertRaisesRegex(ValueError,'predecessors'):
+            self.prepare(rename,read=read)
+        plan=self.prepare(indent,rename,read=read)
+        self.assertEqual([item['status'] for item in plan['results']],['applied','applied'])
+        self.commit(plan)
+        after=self.snapshot()['taskLists'][0]['items']
+        self.assertEqual(after[-1]['id'],task['id'])
+        self.assertEqual(after[-1]['parentID'],parent['id'])
+        self.assertEqual(after[-1]['text'],'Edited during indentation')
+
+    def test_move_and_later_edit_wait_for_pending_branch_predecessors(self):
+        read,before=self.move_fixture()
+        _,task,child,_=before[0]['items']
+        new_child=self.edit('add',parentID=task['id'],text='New child')
+        transfer=self.transfer(before,0,1,task,[task['id'],child['id'],new_child['rowID']])
+        rename=self.edit('replace',list_index=1,rowID=task['id'],baseText=task['text'],text='Moved and renamed')
+        with self.assertRaisesRegex(ValueError,'predecessors'):
+            self.prepare(transfer,read=read)
+        with self.assertRaisesRegex(ValueError,'predecessors'):
+            self.prepare(rename,read=read)
+        plan=self.prepare(new_child,transfer,rename,read=read)
+        self.assertEqual([result['status'] for result in plan['results']],['applied']*3)
+        self.commit(plan)
+        rows={row['id']:row for row in self.snapshot()['taskLists'][1]['items']}
+        self.assertEqual(rows[task['id']]['text'],'Moved and renamed')
+        self.assertEqual(rows[new_child['rowID']]['parentID'],task['id'])
 
     def undo_delete(self, deletion):
         keys=('listID','rowID','baseText','text','baseCompleted','basePageHash')

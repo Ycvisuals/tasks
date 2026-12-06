@@ -89,8 +89,52 @@ struct PageTaskTree {
         guard let index=preorder.firstIndex(where:{$0.id==id}) else { return nil }
         return preorder[(index+1)...].firstIndex { !ancestors(of:$0).contains(id) } ?? preorder.endIndex
     }
+    func branch(_ id:String,in rows:[PageTask]) -> [PageTask] {
+        guard let root=byID[id] else { return [] }
+        return [root]+rows.filter { ancestors(of:$0).contains(id) }
+    }
     func breadcrumb(for task: PageTask, in listTitle: String) -> [String] {
         [listTitle] + ancestors(of: task).reversed().compactMap { byID[$0]?.text }
+    }
+}
+struct PageTaskMove: Codable {
+    let destinationListID: String
+    let sourceParentID: String?
+    let parentID: String?
+    let beforeID: String?
+    let branchIDs: [String]
+
+    func apply(rowID:String,sourceIndex:Int,to lists:inout [PageTaskList]) -> Bool {
+        guard let targetIndex=lists.firstIndex(where:{$0.id==destinationListID}),
+              targetIndex != sourceIndex || parentID != sourceParentID else { return false }
+        let source=lists[sourceIndex].items
+        var branch=PageTaskTree(source).branch(rowID,in:source)
+        let ids=Set(branchIDs)
+        let remaining=source.filter { !ids.contains($0.id) }
+        var target=targetIndex==sourceIndex ? remaining:lists[targetIndex].items
+        guard let root=branch.first,root.parentID==sourceParentID,root.checkable != false,
+              Set(branch.map(\.id))==ids,branch.allSatisfy({ !$0.missingSource && !$0.conflict }),
+              target.filter({ !$0.missingSource }).count+branch.count<=100,
+              !target.contains(where:{ ids.contains($0.id) }) else { return false }
+        let tree=PageTaskTree(target)
+        if let parentID {
+            guard let parent=tree.byID[parentID],!parent.missingSource else { return false }
+        }
+        let index: Int
+        if let beforeID {
+            guard let anchor=target.firstIndex(where:{$0.id==beforeID && $0.parentID==parentID && !$0.missingSource}) else { return false }
+            index=anchor
+        } else if let parentID,let last=target.lastIndex(where:{$0.id==parentID || tree.ancestors(of:$0).contains(parentID)}) {
+            index=last+1
+        } else {
+            index=target.count
+        }
+        branch[0].parentID=parentID
+        for row in branch.indices { branch[row].pending=true }
+        target.insert(contentsOf:branch,at:index)
+        lists[sourceIndex].items=remaining
+        lists[targetIndex].items=target
+        return true
     }
 }
 struct DirectDrop:Equatable {
@@ -110,13 +154,17 @@ func directDrop(at point:CGPoint,source:String,frames:[String:CGRect],allowed:Se
     guard let closest,point.y>=closest.value.minY-19,point.y<=closest.value.maxY+19 else { return nil }
     return DirectDrop(id:closest.key,after:point.y>=closest.value.midY)
 }
+func taskDropList(at point:CGPoint,source:String,frames:[String:CGRect]) -> String? {
+    let eligible=frames.filter { $0.key != source && $0.value.contains(point) }
+    return eligible.count==1 ? eligible.first?.key : nil
+}
 enum TaskPresentationDrag {
     static func scope(listID:String,parentID:String?)->String { "task-rows:"+listID+":"+(parentID ?? "root") }
-    static func ordered(_ rows:[PageTask],listID:String,layout:BoardLayout)->[PageTask] {
+    static func ordered(_ rows:[PageTask],listID:String,layout:BoardLayout,pins:[TaskPin]?=nil)->[PageTask] {
         let byID=Dictionary(rows.map{($0.id,$0)},uniquingKeysWith:{a,_ in a})
         let siblings=Dictionary(grouping:rows) { task in task.parentID.flatMap { byID[$0] != nil ? $0:nil } }
         let tree=PageTaskTree(rows)
-        let pinned=(layout.taskPins ?? []).filter { $0.listID==listID }
+        let pinned=(pins ?? layout.taskPins ?? []).filter { $0.listID==listID }
         var priority=[String:Int]()
         for (place,pin) in pinned.enumerated() {
             guard let task=byID[pin.taskID],!task.completed,task.checkable != false,!task.missingSource else { continue }
@@ -167,6 +215,23 @@ func runPageTaskTreeTests() throws {
     try check(directDrop(at:CGPoint(x:20,y:50),source:"p",frames:measured,allowed:["p","s"])==DirectDrop(id:"s",after:true),"drag maps lower half to after")
     try check(directDrop(at:CGPoint(x:20,y:9),source:"p",frames:measured,allowed:["p","s"])==nil,"release on original row preserves order")
     try check(directDrop(at:CGPoint(x:20,y:50),source:"p",frames:measured,allowed:["p"])==nil,"ineligible nesting stays put")
+    let destinations=["office":CGRect(x:0,y:0,width:160,height:80),
+                      "personal":CGRect(x:0,y:90,width:160,height:40)]
+    try check(taskDropList(at:CGPoint(x:20,y:110),source:"office",frames:destinations)=="personal","collapsed list accepts a task drop")
+    try check(taskDropList(at:CGPoint(x:20,y:84),source:"office",frames:destinations)==nil,"gap does not accept a task drop")
+    let other=PageTaskList(id:"personal",title:"Personal",items:[PageTask(id:"z",text:"Existing task",completed:false)])
+    var across=[office,other]
+    let move=PageTaskMove(destinationListID:"personal",sourceParentID:"p",parentID:nil,beforeID:"z",branchIDs:["c","g"])
+    try check(move.apply(rowID:"c",sourceIndex:0,to:&across),"move a nested branch")
+    try check(across[0].items.map(\.id)==["p","s"] && across[1].items.map(\.id)==["c","g","z"],"both lists reflect one move")
+    try check(across[1].items[0].parentID==nil && across[1].items[1].parentID=="c","only the moved root changes parent")
+    try check(resolveTaskPins([TaskPin(listID:"office",taskID:"c")],in:across).first?.list.id=="personal","pin follows the task ID")
+    let reverse=PageTaskMove(destinationListID:"office",sourceParentID:nil,parentID:"p",beforeID:nil,branchIDs:["c","g"])
+    try check(reverse.apply(rowID:"c",sourceIndex:1,to:&across) && across[0].items.map(\.id)==["p","c","g","s"],"undo restores the ancestor and order")
+    let indent=PageTaskMove(destinationListID:"office",sourceParentID:nil,parentID:"c",beforeID:nil,branchIDs:["s"])
+    try check(indent.apply(rowID:"s",sourceIndex:0,to:&across) && across[0].items.last?.parentID=="c","indent within a list keeps the existing row")
+    let cycleMove=PageTaskMove(destinationListID:"office",sourceParentID:"p",parentID:"g",beforeID:nil,branchIDs:["c","g","s"])
+    try check(!cycleMove.apply(rowID:"c",sourceIndex:0,to:&across),"reject moving a branch under its own descendant")
     var elevated=BoardLayout()
     elevated.togglePinned(TaskPin(listID:"office",taskID:"s"))
     try check(TaskPresentationDrag.ordered(rows,listID:"office",layout:elevated).map(\.id)==["s","p","c","g"],"pin climbs only in its source list")
@@ -185,9 +250,13 @@ struct PinnedTaskRow:Identifiable {
 func resolveTaskPins(_ pins:[TaskPin],in lists:[PageTaskList]) -> [PinnedTaskRow] {
     var seen=Set<TaskPin>()
     return pins.compactMap { pin in
-        guard seen.insert(pin).inserted,let list=lists.first(where:{$0.id==pin.listID}),
-              let task=list.items.first(where:{$0.id==pin.taskID}),task.checkable != false,!task.missingSource else { return nil }
-        return PinnedTaskRow(pin:pin,list:list,task:task)
+        let candidates=lists.compactMap { list in
+            list.items.first(where:{$0.id==pin.taskID && $0.checkable != false && !$0.missingSource})
+                .map { PinnedTaskRow(pin:pin,list:list,task:$0) }
+        }
+        guard let row=candidates.first(where:{$0.list.id==pin.listID}) ?? (candidates.count==1 ? candidates.first:nil),
+              seen.insert(TaskPin(listID:row.list.id,taskID:row.task.id)).inserted else { return nil }
+        return row
     }
 }
 struct TaskHoverActions:View {
@@ -320,6 +389,8 @@ struct PageTasksCard: View {
     @ObservedObject var layout:LayoutStore
     @ObservedObject var edits:LocalEditStore
     let listDrag:(DragGesture.Value,Bool)->Void
+    let moveAcrossLists:(PageTask,PageTaskList,DragGesture.Value,Bool)->Bool
+    let currentSnapshot:()->Snapshot?
     let detach:()->Void
     let listID:String
     let search:String
@@ -335,22 +406,24 @@ struct PageTasksCard: View {
     @State private var newTaskID:String?
     @State private var draftParentID:String?
     @State private var draftAfterID:String?
+    @State private var draftIndentParentID:String?
     @State private var draggingRow:String?
     @State private var rowDrop:DirectDrop?
     @State private var measuredRows:[String:CGRect]=[:]
-    var rowsCoordinate:String { "widget-task-rows:"+listID }
     @State private var hoveredRow:String?
     @State private var deleteTask:PageTask?
     @State private var deletionAlert=false
     @State private var deletionFailed=false
+    @State private var indentFailed=false
     @State private var headerHovered=false
     @State private var showAll=false
     @State private var showCompleted=false
     @State private var undoTokens:[String:UUID]=[:]
     func moveRow(_ task:PageTask,list:PageTaskList,value:DragGesture.Value,finished:Bool) {
         guard !searching,!task.missingSource else { return }
+        let crossed=moveAcrossLists(task,list,value,finished)
         let peers=list.items.filter { $0.parentID==task.parentID && !$0.missingSource }.map(\.id)
-        let hit=directDrop(at:value.location,source:task.id,frames:measuredRows,allowed:Set(peers))
+        let hit=crossed ? nil:directDrop(at:value.location,source:task.id,frames:measuredRows,allowed:Set(peers))
         if !finished { draggingRow=task.id;rowDrop=hit;return }
         defer { draggingRow=nil;rowDrop=nil }
         guard let hit else { return }
@@ -366,6 +439,7 @@ struct PageTasksCard: View {
         }
         draftParentID=parent?.id
         draftAfterID=nil
+        draftIndentParentID=nil
         if parent != nil { showAll=true }
         newTaskID=UUID().uuidString
     }
@@ -384,11 +458,12 @@ struct PageTasksCard: View {
         if anchor.completed { showCompleted=true }
         draftParentID=anchor.parentID
         draftAfterID=anchor.id
+        draftIndentParentID=nil
         newTaskID=request.id.uuidString
     }
     func closeDraft() {
         let returnTo = (draftAfterID ?? draftParentID).map { TaskFocusID.row(TaskPin(listID:listID,taskID:$0)) } ?? .list(listID)
-        newTaskID=nil;draftParentID=nil;draftAfterID=nil
+        newTaskID=nil;draftParentID=nil;draftAfterID=nil;draftIndentParentID=nil
         if let keyboard {
             DispatchQueue.main.async {
                 if newTaskID == nil && keyboard.focus.wrappedValue == nil { keyboard.focus.wrappedValue = returnTo }
@@ -422,21 +497,43 @@ struct PageTasksCard: View {
         let first=Set(matches.prefix(6).map(\.id))
         return matches.filter { first.contains($0.id) || $0.conflict || undoTokens[$0.id] != nil }.map(\.id)
     }
+    func indentTask(_ task:PageTask,following parent:PageTask?) -> Bool {
+        guard !searching,task.checkable != false,!task.missingSource,!task.conflict,
+              let parent,parent.id != task.parentID,!parent.conflict,!parent.missingSource,
+              let current=currentSnapshot(),current.taskPage != nil else { return false }
+        guard edits.moveTask(task.id,from:listID,to:listID,under:parent.id,
+                             snapshot:current,currentSnapshot:currentSnapshot) else {
+            indentFailed=true
+            return true
+        }
+        if layout.model.isTaskCollapsed(parent.id,listID:listID) {
+            layout.update { $0.toggleTask(parent.id,listID:listID) }
+        }
+        showAll=true
+        return true
+    }
     func taskContext(_ task:PageTask,isNew:Bool=false)->EditDraft {
         let base=task.conflict ? snapshot.taskLists?.first(where:{ $0.id==listID })?.items.first(where:{ $0.id==task.id })?.text:nil
-        return EditDraft(row:TaskLine(id:task.id,section:"current",text:task.text,url:task.url),isNew:isNew,revision:snapshot.revision,baseText:base,target:"pageTask",listID:listID,pageHash:snapshot.taskPage?.hash,parentID:isNew ? task.parentID:nil,afterID:isNew ? draftAfterID:nil)
+        return EditDraft(row:TaskLine(id:task.id,section:"current",text:task.text,url:task.url),isNew:isNew,revision:snapshot.revision,baseText:base,target:"pageTask",listID:listID,pageHash:snapshot.taskPage?.hash,parentID:isNew ? task.parentID:nil,afterID:isNew && draftIndentParentID==nil ? draftAfterID:nil)
     }
-    func draftEditor(_ id:String,depth:Int)->some View {
-        let task=PageTask(id:id,text:"",completed:false,parentID:draftParentID)
+    func draftEditor(_ id:String,depth:Int,indentTarget:String?=nil)->some View {
+        let task=PageTask(id:id,text:"",completed:false,parentID:draftIndentParentID ?? draftParentID)
         let context=taskContext(task,isNew:true)
         return HStack(alignment:.top,spacing:5*scale) {
             TaskCompletionMark(completed:false,nested:depth>0).allowsHitTesting(false).accessibilityHidden(true)
             InlineEditableText(text:"",startEditing:true,onFinish:closeDraft,
                                onCreateSibling:{ addSibling(listID,id) },
+                               draftIndentTarget:indentTarget,onDraftIndented:{ draftIndentParentID=$0 },
                                onSave:{ placeDraftInLocalOrder(context) },context:context)
         }.modifier(TaskTreeInset(depth:depth)).id(id)
     }
     func placeDraftInLocalOrder(_ draft:EditDraft) {
+        if let parent=draftIndentParentID {
+            if layout.model.isTaskCollapsed(parent,listID:listID) {
+                layout.update { $0.toggleTask(parent,listID:listID) }
+            }
+            showAll=true
+        }
         let scope=TaskPresentationDrag.scope(listID:listID,parentID:draft.parentID)
         guard let after=draft.afterID,layout.model.presentationOrder?[scope] != nil,let list=selected else { return }
         let peers=list.items.filter { $0.parentID==draft.parentID && !$0.missingSource }.map(\.id)
@@ -475,10 +572,14 @@ struct PageTasksCard: View {
                     .onChanged { listDrag($0,false) }.onEnded { listDrag($0,true) })
                 if !folded {
                 Divider().opacity(0.6)
-                let rows=TaskPresentationDrag.ordered(list.items,listID:list.id,layout:layout.model)
+                let pins=resolveTaskPins(layout.model.taskPins ?? [],in:lists).filter { $0.list.id==list.id }
+                let pinIDs=pins.map { TaskPin(listID:list.id,taskID:$0.task.id) }
+                let rows=TaskPresentationDrag.ordered(list.items,listID:list.id,layout:layout.model,pins:pinIDs)
                 let tree=PageTaskTree(list.items)
                 let collapsed=Set(layout.model.collapsedTaskIDs?[list.id] ?? [])
                 let shown=Set(visibleTaskIDs(rows,tree:tree,collapsed:collapsed))
+                let visibleTasks=rows.filter { shown.contains($0.id) && $0.checkable != false && !$0.missingSource }
+                let previousTasks=Dictionary(uniqueKeysWithValues:zip(visibleTasks.dropFirst().map(\.id),visibleTasks))
                 let afterBranch=draftAfterID.flatMap { tree.endOfBranch($0,in:rows) }
                     .flatMap { rows[..<$0].last(where:{ shown.contains($0.id) })?.id }
                 let moreCount=rows.filter { tree.visible($0,collapsed:collapsed) && (!$0.completed || showCompleted || undoTokens[$0.id] != nil || $0.conflict) && !shown.contains($0.id) }.count
@@ -488,6 +589,7 @@ struct PageTasksCard: View {
                             let visible=shown.contains(task.id)
                             let depth=min(tree.ancestors(of:task).count,6)
                             let pin=TaskPin(listID:list.id,taskID:task.id)
+                            let savedPin=pins.first(where:{$0.task.id==task.id})?.pin
                             let focusID=TaskFocusID.row(pin)
                             let hasBranch=tree.parentIDs.contains(task.id)
                             let canToggle=task.checkable != false && !task.missingSource
@@ -515,7 +617,9 @@ struct PageTasksCard: View {
                                     InlineEditableText(text:task.text,size:task.checkable == false ? 9.5:10.5,weight:task.checkable == false ? .semibold:.regular,
                                                        pending:task.pending,conflict:task.conflict,editable:!task.missingSource,isVisible:visible,
                                                        onCreateChild:canAddChild(task) ? { openDraft(parent:task) }:nil,
-                                                       onCreateSibling:{ addSibling(listID,task.id) },makeCheckable:convertSaver(task),
+                                                       onCreateSibling:{ addSibling(listID,task.id) },
+                                                       onIndent:!searching && canToggle ? { indentTask(task,following:previousTasks[task.id]) }:nil,
+                                                       makeCheckable:convertSaver(task),
                                                        focusID:focusID,onSpace:canToggle ? { toggle(task,list:list) }:nil,
                                                        onBranchKey:hasBranch && !searching ? { expanded in
                                                            if expanded == collapsed.contains(task.id) { layout.update { $0.toggleTask(task.id,listID:list.id) } }
@@ -539,8 +643,8 @@ struct PageTasksCard: View {
                                     ToolButton(symbol:"arrow.uturn.backward",help:"ביטול סימון השלמה",active:true) { toggle(task,list:list) }
                                 }
                                 if task.checkable != false && !task.missingSource {
-                                    TaskHoverActions(visible:actionsVisible,pinned:layout.model.isPinned(pin),canDelete:canDelete,
-                                        pin:{ layout.toggleTaskPin(pin) },
+                                    TaskHoverActions(visible:actionsVisible,pinned:savedPin != nil,canDelete:canDelete,
+                                        pin:{ layout.toggleTaskPin(savedPin ?? pin) },
                                         delete:{ deleteTask=task;deletionAlert=true })
                                 }
                             }.modifier(TaskTreeInset(depth:depth))
@@ -554,19 +658,18 @@ struct PageTasksCard: View {
                             .contextMenu {
                                 if canAddChild(task) { Button("הוספת תת־משימה") { openDraft(parent:task) } }
                                 if task.checkable != false && !task.missingSource {
-                                    let pin=TaskPin(listID:list.id,taskID:task.id)
-                                    Button(layout.model.isPinned(pin) ? "הסר נעץ":"נעץ במשימות החשובות") { layout.toggleTaskPin(pin) }
+                                    Button(savedPin != nil ? "הסר נעץ":"נעץ במשימות החשובות") { layout.toggleTaskPin(savedPin ?? pin) }
                                 }
                                 if let url=safeURL(task.url) { Link("פתיחת הקישור",destination:url) }
                             }
                             .contentShape(Rectangle())
-                            .simultaneousGesture(DragGesture(minimumDistance:8,coordinateSpace:.named(rowsCoordinate))
+                            .simultaneousGesture(DragGesture(minimumDistance:8,coordinateSpace:.named("widget-task-lists"))
                                 .onChanged { moveRow(task,list:list,value:$0,finished:false) }
                                 .onEnded { moveRow(task,list:list,value:$0,finished:true) })
                             .background {
                                 if visible {
                                     GeometryReader { g in
-                                        Color.clear.preference(key:DirectDragFrames.self,value:[task.id:g.frame(in:.named(rowsCoordinate))])
+                                        Color.clear.preference(key:DirectDragFrames.self,value:[task.id:g.frame(in:.named("widget-task-lists"))])
                                     }
                                 }
                             }
@@ -582,14 +685,15 @@ struct PageTasksCard: View {
                             if visible,let id=newTaskID {
                                 if task.id==afterBranch {
                                     let anchorDepth=draftAfterID.flatMap { tree.byID[$0] }.map { tree.ancestors(of:$0).count } ?? 0
-                                    draftEditor(id,depth:min(anchorDepth,6))
+                                    let indentTarget = canToggle && !task.conflict ? task.id:nil
+                                    let draftDepth = draftIndentParentID==task.id ? depth+1:anchorDepth
+                                    draftEditor(id,depth:min(draftDepth,6),indentTarget:indentTarget)
                                 } else if draftAfterID==nil,draftParentID==task.id,!collapsed.contains(task.id) {
                                     draftEditor(id,depth:min(depth+1,6))
                                 }
                             }
                         }
                 }.frame(maxWidth:.infinity,alignment:.leading)
-                 .coordinateSpace(name:rowsCoordinate)
                  .onPreferenceChange(DirectDragFrames.self) { measuredRows=$0 }
                  .transformPreference(DirectDragFrames.self) { $0=[:] }
                 if searching && shown.isEmpty { Text("אין משימות תואמות").boardFont(10).foregroundStyle(.secondary) }
@@ -640,5 +744,6 @@ struct PageTasksCard: View {
                 Button("ביטול",role:.cancel) {}
             } message: { task in Text(task.text) }
             .alert("המשימה לא נמחקה",isPresented:$deletionFailed) { Button("אישור",role:.cancel) {} }
+            .alert("המשימה לא הוזחה",isPresented:$indentFailed) { Button("אישור",role:.cancel) {} }
     }
 }

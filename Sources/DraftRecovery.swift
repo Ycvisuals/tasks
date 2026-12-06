@@ -45,6 +45,15 @@ struct LocalDraft: Codable, Identifiable {
         return true
     }
 
+    func hasTaskDraft(in listID: String, affecting ids: Set<String>) -> Bool {
+        active.values.contains { key in key[1] == "pageTask" && key[2] == listID && ids.contains(key[3]) }
+            || stored.contains { draft in
+                let context = draft.context
+                let references = [context.row.id, context.parentID, context.afterID].compactMap { $0 }
+                return context.target == "pageTask" && context.listID == listID && references.contains(where: ids.contains)
+            }
+    }
+
     func update(_ session: LocalDraft, text: String) {
         var next = stored.filter { $0.id != session.id }
         if text != session.context.row.text && !(session.context.isNew && text.isEmpty) {
