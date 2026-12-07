@@ -18,8 +18,12 @@ struct InlineEditableText: View {
     var onCreateChild: (() -> Void)? = nil
     var onCreateSibling: (() -> Void)? = nil
     var onIndent: (() -> Bool)? = nil
+    var onOutdent: (() -> Bool)? = nil
     var draftIndentTarget: String? = nil
-    var onDraftIndented: ((String) -> Void)? = nil
+    var draftOutdent: TaskDraftPosition? = nil
+    var onDraftPlaced: ((TaskDraftPosition) -> Void)? = nil
+    var onPrevious: ((Bool) -> Void)? = nil
+    var editRequest: UUID? = nil
     var onSave: (() -> Void)? = nil
     var makeCheckable: ((String, String) -> Bool)? = nil
     var focusID: TaskFocusID? = nil
@@ -67,7 +71,8 @@ struct InlineEditableText: View {
                         let value = Binding(get: { draft }, set: updateDraft)
                         if context.target == "pageTask" {
                             RTLTextEditor(text: value, compact: true, size: size * scale, weight: nativeWeight,
-                                          isVisible: isVisible, submit: submitTask, cancel: discard, indent: indent)
+                                          isVisible: isVisible, submit: submitTask, cancel: discard,
+                                          indent: indent, outdent: outdent, backspaceAtStart: backspaceAtStart)
                                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
                                 .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(mint.opacity(0.55)).allowsHitTesting(false))
                                 .help("Enter למשימה הבאה · Shift+Enter לשורה חדשה · Esc לביטול" +
@@ -122,6 +127,7 @@ struct InlineEditableText: View {
                 .accessibilityLabel("עריכה: " + text)
                 .accessibilityIdentifier("עריכה: " + text)
                 .accessibilityValue(pending && !conflict ? "ממתין לסנכרון":"")
+                .simultaneousGesture(TapGesture().onEnded { focusRow() })
                 .gesture(TapGesture(count: 2).exclusively(before: TapGesture(count: 1))
                     .onEnded { result in
                         switch result {
@@ -131,14 +137,15 @@ struct InlineEditableText: View {
                         case .second:
                             if let singleClick { singleClick() }
                             else if doubleClick != nil { beginEditing() }
-                            else if editable {
-                                if let focusID, let keyboard { keyboard.focus.wrappedValue = focusID }
-                                else { rowFocused = true }
-                            }
+                            else { focusRow() }
                         }
                     })
                 .accessibilityAction(named: Text("עריכה")) { beginEditing() }
-                .accessibilityAction { if let singleClick { singleClick() } else { beginEditing() } }
+                .accessibilityAction {
+                    if let singleClick { singleClick() }
+                    else if doubleClick != nil { beginEditing() }
+                    else { focusRow() }
+                }
                 .help(clickHelp)
             }
         }
@@ -152,6 +159,7 @@ struct InlineEditableText: View {
             initialized = true
             if startEditing { beginEditing() }
         }
+        .onChange(of: editRequest) { _, request in if request != nil { beginEditing() } }
         .onDisappear { if let session { drafts.release(session, discard: false) } }
         .onChange(of: editable) { _, allowed in if !allowed && editing { finishEditing(discardDraft: false) } }
     }
@@ -162,12 +170,16 @@ struct InlineEditableText: View {
             onCreateChild()
             return .handled
         }
+        if press.key == .tab, press.taskModifiers == .shift { return outdent() ? .handled : .ignored }
+        if press.taskModifiers == .command, isBackspace(press), let onDelete { onDelete(); return .handled }
         guard press.taskModifiers.isEmpty else { return .ignored }
-        if press.characters == "\u{8}" || press.characters == "\u{7f}" || press.characters == "\u{f728}" {
-            guard let onDelete else { return .ignored }
-            onDelete()
+        if isBackspace(press) {
+            if outdent() { return .handled }
+            guard let onPrevious else { return .ignored }
+            onPrevious(false)
             return .handled
         }
+        if press.characters == "\u{f728}", let onDelete { onDelete(); return .handled }
         switch press.key {
         case .tab:
             return indent() ? .handled:.ignored
@@ -180,13 +192,23 @@ struct InlineEditableText: View {
         case .leftArrow, .rightArrow:
             guard let onBranchKey else { return .ignored }
             onBranchKey(press.key == .leftArrow)
-        case .delete, .deleteForward:
+        case .deleteForward:
             guard let onDelete else { return .ignored }
             onDelete()
         default:
             return .ignored
         }
         return .handled
+    }
+
+    private func isBackspace(_ press: KeyPress) -> Bool {
+        press.key != .deleteForward && (press.key == .delete || press.characters == "\u{8}" || press.characters == "\u{7f}")
+    }
+
+    private func focusRow() {
+        guard isVisible, editable else { return }
+        if let focusID, let keyboard { keyboard.focus.wrappedValue = focusID }
+        else if singleClick == nil && doubleClick == nil { rowFocused = true }
     }
 
     private var displayText: String {
@@ -210,23 +232,52 @@ struct InlineEditableText: View {
         if let session { drafts.update(session, text: text) }
     }
     private func indent() -> Bool {
-        if let current=session,current.context.isNew {
-            guard let parent=draftIndentTarget,let onDraftIndented,current.context.parentID != parent else { return false }
-            var context=current.context
-            context.parentID=parent
-            context.afterID=nil
-            let next=LocalDraft(id:current.id,columnID:current.columnID,context:context,text:draft)
-            drafts.update(next,text:draft)
-            session=next
-            onDraftIndented(parent)
-            return true
+        if session?.context.isNew == true {
+            guard let parent = draftIndentTarget else { return false }
+            return placeDraft(TaskDraftPosition(parentID: parent, afterID: nil))
         }
         return onIndent?() ?? false
     }
+
+    private func outdent() -> Bool {
+        if session?.context.isNew == true {
+            guard let draftOutdent else { return false }
+            return placeDraft(draftOutdent)
+        }
+        return onOutdent?() ?? false
+    }
+
+    private func placeDraft(_ placement: TaskDraftPosition) -> Bool {
+        guard let current = session, let onDraftPlaced,
+              (current.context.parentID != placement.parentID || current.context.afterID != placement.afterID) else { return false }
+        var context = current.context
+        context.parentID = placement.parentID
+        context.afterID = placement.afterID
+        let next = LocalDraft(id: current.id, columnID: current.columnID, context: context, text: draft)
+        drafts.update(next, text: draft)
+        session = next
+        onDraftPlaced(placement)
+        return true
+    }
+
+    private func backspaceAtStart() -> Bool {
+        if outdent() { return true }
+        guard let onPrevious else { return false }
+        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft != baseline || initialConflict {
+            guard saveSession() else { saveFailed = true; return true }
+        }
+        finishEditing(restoreFocus: false)
+        onPrevious(true)
+        return true
+    }
+
     private func saveSession() -> Bool {
         guard let session else { return false }
         let saved = edits.saveDraft(session.context, columnID: session.columnID, text: draft, editID: session.id)
-        if saved { onSave?() }
+        if saved {
+            drafts.finishSubmitted(session, journal: edits)
+            onSave?()
+        }
         return saved
     }
     private func commit(restoreFocus: Bool = true) {
@@ -257,7 +308,7 @@ struct InlineEditableText: View {
         onCreateSibling()
     }
     private func clickAway() {
-        guard editing,isVisible else { return }
+        guard editing, isVisible else { return }
         if draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || draft==baseline {
             finishEditing(restoreFocus:false)
             return
@@ -267,6 +318,7 @@ struct InlineEditableText: View {
     private func convertToTask() {
         guard editing,let callback=sessionConvert,let session else { return }
         guard !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,callback(draft,session.id) else { saveFailed=true; return }
+        drafts.finishSubmitted(session, journal: edits)
         finishEditing()
     }
     private func discard() {

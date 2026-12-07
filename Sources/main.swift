@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import ImageIO
 import SwiftUI
 import Combine
 import UniformTypeIdentifiers
@@ -49,20 +50,20 @@ struct MarketQuotes: Decodable {
     let btcUsd:Quote?
 }
 struct NewsArchive: Decodable { let items: [DailyNews.Story] }
-struct NewsReplacement: Codable {
+struct NewsReplacement: Codable, Equatable {
     let at: Date
     let title: String
     let url: URL
     let replacement: URL
 }
-struct NewsRating: Codable {
+struct NewsRating: Codable, Equatable {
     let at: Date
     let title: String
     let url: URL
     let positive: Bool
     let detail: String?
 }
-struct NewsChoices: Codable {
+struct NewsChoices: Codable, Equatable {
     var editionID = ""
     var visible:[URL] = []
     var feedback:[NewsReplacement] = []
@@ -145,13 +146,9 @@ func newsCandidate(_ pool: [DailyNews.Story], feedback: [NewsReplacement], ratin
         return lhs.index < rhs.index
     }?.story
 }
-func cachedNewsThumbnail(_ url:URL) -> URL {
-    let hash=SHA256.hash(data:Data(url.absoluteString.utf8)).map { String(format:"%02x",$0) }.joined()
-    return root.appendingPathComponent("news-thumbnails",isDirectory:true).appendingPathComponent(hash+".jpg")
-}
-func hasNewsThumbnail(_ story:DailyNews.Story)->Bool {
-    guard let url=story.imageURL,url.scheme=="https",url.host != nil,url.user==nil,url.password==nil else { return false }
-    return NSImage(contentsOf: cachedNewsThumbnail(url))?.isValid == true
+func cachedNewsThumbnail(_ url: URL, directory: URL) -> URL {
+    let hash = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
+    return directory.appendingPathComponent("news-thumbnails", isDirectory: true).appendingPathComponent(hash + ".jpg")
 }
 func runNewsTests() {
     let rows=(0..<8).map{ n in DailyNews.Story(title:"News \(n)",detail:"",url:URL(string:"https://example.org/\(n)")!,imageURL:nil) }
@@ -208,7 +205,13 @@ struct WorkColumn: Codable, Identifiable {
     let stages: [WorkStage]?
 }
 let home = FileManager.default.homeDirectoryForCurrentUser
+#if BATSAD_FIXTURE
+let isFixture = true
+let root = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Fixture", isDirectory: true)
+#else
+let isFixture = false
 let root = home.appendingPathComponent("dot-progress", isDirectory: true)
+#endif
 let statusURL = root.appendingPathComponent("status.json")
 let appDisplayName = "Batsad"
 let isRendering = CommandLine.arguments.contains(where: { $0.hasPrefix("--render") || $0 == "--ui-tests" })
@@ -223,119 +226,281 @@ func decodeSnapshot(_ data: Data) throws -> Snapshot {
     }
     return result
 }
+private struct BoardReadback {
+    var snapshot: Snapshot?
+    var news: DailyNews?
+    var archive: [DailyNews.Story]?
+    var market: MarketQuotes?
+    var generalNews: GeneralNews?
+    var assets: NotionAssets?
+    var statusFailed = false
+    var artwork: [URL: CGImage?] = [:]
+    var artworkIndex: [URL: URL]?
+}
+
+// All mutable cache members are confined to BoardStore's serial read queue.
+private final class BoardFiles: @unchecked Sendable {
+    let directory: URL
+    private var previous: [String: Data] = [:]
+    private var imageStamps: [URL: String] = [:]
+    private var newsURLs: [URL] = []
+    private var archiveURLs: [URL] = []
+    private var generalURLs: [URL] = []
+    private var artworkIndex: [URL: URL] = [:]
+
+    init(_ directory: URL) { self.directory = directory }
+
+    private func changed<T>(_ name: String, decode: (Data) throws -> T?) throws -> T? {
+        let bytes = try Data(contentsOf: directory.appendingPathComponent(name))
+        guard previous[name] != bytes, let value = try decode(bytes) else { return nil }
+        previous[name] = bytes
+        return value
+    }
+
+    func read() -> BoardReadback {
+        var result = BoardReadback()
+        result.assets = try? changed("notion-assets.json", decode: NotionAssets.decode)
+        result.market = try? changed("market-quotes.json") { bytes in
+            let value = try JSONDecoder().decode(MarketQuotes.self, from: bytes)
+            return value.schemaVersion == 1 ? value : nil
+        }
+        result.generalNews = try? changed("general-news.json") { bytes in
+            let value = try JSONDecoder().decode(GeneralNews.self, from: bytes)
+            guard value.schemaVersion == 1, value.israel.count <= 5, value.world.count <= 5,
+                  (value.israel + value.world).allSatisfy({ safeURL($0.url.absoluteString)?.scheme == "https" }) else { return nil }
+            let israel = value.israel.filter {
+                ($0.source == "C14" && ["www.c14.co.il", "c14.co.il"].contains($0.url.host ?? "")) ||
+                ($0.source.hasPrefix("כלכליסט · ") && ["www.calcalist.co.il", "calcalist.co.il"].contains($0.url.host ?? ""))
+            }
+            return GeneralNews(schemaVersion: 1, israel: israel, world: value.world)
+        }
+        result.archive = try? changed("news-archive.json") { bytes in
+            let value = try JSONDecoder().decode(NewsArchive.self, from: bytes)
+            guard value.items.count <= 28 else { return nil }
+            return value.items.filter { safeURL($0.url.absoluteString)?.scheme == "https" }
+        }
+        result.news = try? changed("daily-news.json") { bytes in
+            let value = try JSONDecoder().decode(DailyNews.self, from: bytes)
+            return value.items.count <= 5 && value.items.allSatisfy { safeURL($0.url.absoluteString)?.scheme == "https" } ? value : nil
+        }
+        do { result.snapshot = try changed("status.json", decode: decodeSnapshot) }
+        catch { result.statusFailed = true }
+
+        if let news = result.news { newsURLs = Array(news.items.prefix(3)).compactMap(\.imageURL) }
+        if let archive = result.archive { archiveURLs = archive.compactMap(\.imageURL) }
+        if let news = result.generalNews { generalURLs = Array(news.israel.prefix(3)).compactMap(\.imageURL) }
+        result.artworkIndex = try? changed("news-source-artwork.json") { bytes in
+            let values = try JSONDecoder().decode([String: String].self, from: bytes)
+            guard values.count <= 100 else { return nil }
+            var index: [URL: URL] = [:]
+            for (article, location) in values {
+                if let article = safeURL(article), let image = safeURL(location), article.scheme == "https", image.scheme == "https" {
+                    index[article] = image
+                }
+            }
+            return index
+        }
+        if let index = result.artworkIndex { artworkIndex = index }
+        let images = Set(newsURLs + generalURLs + archiveURLs + Array(artworkIndex.values))
+        for url in imageStamps.keys.filter({ !images.contains($0) }) {
+            imageStamps[url] = nil
+            result.artwork[url] = .some(nil)
+        }
+        for url in images where safeURL(url.absoluteString)?.scheme == "https" {
+            let file = cachedNewsThumbnail(url, directory: directory)
+            let attrs = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey])
+            let stamp = attrs.map { "\($0.contentModificationDate?.timeIntervalSince1970 ?? 0):\($0.fileSize ?? 0):\(String(describing: $0.fileResourceIdentifier))" } ?? "missing"
+            guard imageStamps[url] != stamp else { continue }
+            imageStamps[url] = stamp
+            guard attrs?.fileSize ?? 0 > 0, attrs?.fileSize ?? 0 < 1_000_000,
+                  let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 512,
+                      kCGImageSourceShouldCacheImmediately: true, kCGImageSourceCreateThumbnailWithTransform: true
+                  ] as CFDictionary) else {
+                result.artwork[url] = .some(nil)
+                continue
+            }
+            result.artwork[url] = .some(image)
+        }
+        return result
+    }
+}
+
 @MainActor final class BoardStore: ObservableObject {
     weak var undo: BoardUndo?
     @Published var snapshot: Snapshot?
     @Published var news: DailyNews?
-    @Published var archive:[DailyNews.Story] = []
-    @Published var newsChoices:NewsChoices = NewsChoices()
+    @Published var archive: [DailyNews.Story] = []
+    @Published var newsChoices = NewsChoices()
     @Published private(set) var newsFeedbackFailed = false
-    @Published var market:MarketQuotes?
-    @Published var generalNews:GeneralNews?
+    @Published var market: MarketQuotes?
+    @Published var generalNews: GeneralNews?
     @Published private(set) var notionAssets: NotionAssets?
-    let assetEdits = NotionAssetEditStore(directory: root, preview: isRendering)
-    private var lastAssetBytes: Data?
-    private var lastGeneralBytes:Data?
-    private var lastMarketBytes:Data?
-    private var lastArchiveBytes:Data?
-    private let newsChoiceURL=root.appendingPathComponent(isRendering ? "qa-news-feedback.json":"news-feedback.json")
-    var newsRows:(active:[DailyNews.Story],previous:[DailyNews.Story]) {
+    @Published private(set) var thumbnails: [URL: NSImage] = [:]
+    @Published private(set) var artworkIndex: [URL: URL] = [:]
+    @Published var error: String?
+    let assetEdits: NotionAssetEditStore
+    private let directory: URL
+    private let files: BoardFiles
+    private let io = DispatchQueue(label: "batsad.board-read", qos: .utility)
+    private let feedbackWriter: SnapshotWriter<NewsChoices>
+    private var loading = false
+    private(set) var lastRead = Date.distantPast
+    private var cacheProcess: Process?
+    private var lastCacheKey: Set<URL> = []
+    private var lastCacheAt = Date.distantPast
+    private var timer: Timer?
+    private var reloadTaskPreferences: ((Snapshot?) -> Void)?
+    var hasUnwrittenNewsChoices: Bool { feedbackWriter.hasWork }
+
+    var newsRows: (active: [DailyNews.Story], previous: [DailyNews.Story]) {
         newsChoices.columns(for: news, archive: archive)
     }
-    func rateNews(_ story:DailyNews.Story,positive:Bool) {
+
+    init(directory: URL = root, reloadInterval: TimeInterval = 5) {
+        self.directory = directory
+        files = BoardFiles(directory)
+        assetEdits = NotionAssetEditStore(directory: directory, preview: isRendering)
+        let choicesURL = directory.appendingPathComponent(isRendering ? "qa-news-feedback.json" : "news-feedback.json")
+        feedbackWriter = SnapshotWriter(label: "batsad.news-feedback", background: true) { choices in
+            try editEncoder().encode(choices).write(to: choicesURL, options: .atomic)
+        }
+        if let data = try? Data(contentsOf: choicesURL), let saved = try? editDecoder().decode(NewsChoices.self, from: data) {
+            newsChoices = saved
+        }
+        reload()
+        timer = Timer.scheduledTimer(withTimeInterval: reloadInterval, repeats: true) { [weak self] tick in
+            MainActor.assumeIsolated {
+                guard let self else { tick.invalidate(); return }
+                self.feedbackWriter.retry()
+                self.reload()
+            }
+        }
+    }
+
+    func rateNews(_ story: DailyNews.Story, positive: Bool) {
         guard let news else { return }
         let previous = newsChoices
         var next = previous
-        guard next.rate(story.url, positive: positive, edition: news, archive: archive, illustrated: hasNewsThumbnail) else { return }
-        guard saveNewsChoices(next) else { return }
-        undo?.register(positive ? "לייק לידיעה" : "החלפת ידיעה") { [weak self] in
-            self?.saveNewsChoices(previous) ?? false
+        guard next.rate(story.url, positive: positive, edition: news, archive: archive,
+                        illustrated: { sourceImage(for: $0.url, proposed: $0.imageURL) != nil }) else { return }
+        let updated = next
+        setNewsChoices(updated)
+        undo?.register(positive ? "לייק לידיעה" : "החלפת ידיעה", redo: { [weak self] in
+            self?.replaceNewsChoices(from: previous, to: updated) ?? false
+        }) { [weak self] in self?.replaceNewsChoices(from: updated, to: previous) ?? false }
+    }
+
+    private func replaceNewsChoices(from expected: NewsChoices, to replacement: NewsChoices) -> Bool {
+        guard newsChoices == expected else { return false }
+        setNewsChoices(replacement)
+        return true
+    }
+
+    private func setNewsChoices(_ choices: NewsChoices) {
+        newsChoices = choices
+        feedbackWriter.submit(choices) { [weak self] saved in
+            if self?.newsFeedbackFailed == saved { self?.newsFeedbackFailed = !saved }
         }
     }
-    private func saveNewsChoices(_ next: NewsChoices) -> Bool {
-        do {
-            try editEncoder().encode(next).write(to: newsChoiceURL, options: .atomic)
-            newsChoices = next
-            newsFeedbackFailed = false
-            return true
-        } catch {
-            newsFeedbackFailed = true
-            return false
+
+    func watchTaskPreferences(in layout: LayoutStore, drafts: DraftStore, boardHasFocus: @escaping () -> Bool) {
+        reloadTaskPreferences = { [weak layout, weak drafts] snapshot in
+            guard let layout, let drafts else { return }
+            drafts.retry()
+            layout.retry()
+            layout.refreshSharedPreferences(snapshot: snapshot, editing: drafts.hasUnfinishedEditing,
+                                            boardHasFocus: boardHasFocus())
         }
     }
-    private var lastNewsBytes: Data?
-    @Published var error: String?
-    @Published var now = Date()
-    private var lastData: Data?
-    private var timer: Timer?
-    init() {
-        if let data=try? Data(contentsOf:newsChoiceURL),let saved=try? editDecoder().decode(NewsChoices.self,from:data) { newsChoices=saved }
-        reload()
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.now = Date(); self?.reload() }
-        }
-    }
-    func reload() {
+
+    private func reload() {
+        guard !loading else { return }
+        loading = true
         assetEdits.reload()
-        if let bytes = try? Data(contentsOf: root.appendingPathComponent("notion-assets.json")),
-           bytes != lastAssetBytes, let next = try? NotionAssets.decode(bytes),
-           let date = next.observedDate, date >= (notionAssets?.observedDate ?? .distantPast) {
-            notionAssets = next
-            lastAssetBytes = bytes
+        let files = files
+        io.async { [weak self] in
+            let result = files.read()
+            DispatchQueue.main.async { self?.apply(result) }
+        }
+    }
+
+    private func apply(_ result: BoardReadback) {
+        loading = false
+        lastRead = Date()
+        if let assets = result.assets, let date = assets.observedDate, date >= (notionAssets?.observedDate ?? .distantPast) {
+            notionAssets = assets
             if !isRendering {
-                let receipt: [String: Any] = ["observedAt": next.observedAt, "count": next.items.count,
-                                              "sourceURL": next.sourceURL.absoluteString]
-                if let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]) {
-                    try? data.write(to: root.appendingPathComponent("notion-assets-display-receipt.json"), options: .atomic)
-                }
+                writeReceipt("notion-assets-display-receipt.json", [
+                    "observedAt": assets.observedAt, "count": assets.items.count, "sourceURL": assets.sourceURL.absoluteString
+                ])
             }
         }
-        if let bytes=try? Data(contentsOf:root.appendingPathComponent("general-news.json")),bytes != lastGeneralBytes,
-           let next=try? JSONDecoder().decode(GeneralNews.self,from:bytes),next.schemaVersion==1,
-           next.israel.count<=5,next.world.count<=5,
-           (next.israel+next.world).allSatisfy({ $0.url.scheme=="https" && $0.url.host != nil && $0.url.user==nil && $0.url.password==nil }) {
-            let allowed=next.israel.filter {
-                ($0.source=="C14" && ["www.c14.co.il","c14.co.il"].contains($0.url.host ?? "")) ||
-                ($0.source.hasPrefix("כלכליסט · ") && ["www.calcalist.co.il","calcalist.co.il"].contains($0.url.host ?? ""))
+        if let general = result.generalNews { generalNews = general }
+        if let market = result.market { self.market = market }
+        if let archive = result.archive { self.archive = archive }
+        if let news = result.news {
+            self.news = news
+            writeReceipt(isRendering ? "qa-news-display-receipt.json" : "news-display-receipt.json",
+                         ["date": news.date, "messageID": news.messageID])
+        }
+        if let index = result.artworkIndex, index != artworkIndex { artworkIndex = index }
+        if !result.artwork.isEmpty {
+            var images = thumbnails
+            for (url, value) in result.artwork {
+                images[url] = value.map { NSImage(cgImage: $0, size: .zero) }
             }
-            generalNews=GeneralNews(schemaVersion:1,israel:allowed,world:next.world);lastGeneralBytes=bytes
+            thumbnails = images
         }
-        if let bytes=try? Data(contentsOf:root.appendingPathComponent("market-quotes.json")),bytes != lastMarketBytes,
-           let next=try? JSONDecoder().decode(MarketQuotes.self,from:bytes),next.schemaVersion==1 {
-            market=next;lastMarketBytes=bytes
+        if let next = result.snapshot, next.revision >= (snapshot?.revision ?? 0) {
+            snapshot = next
+            writeReceipt(isRendering ? "qa-display-receipt.json" : "display-receipt.json", [
+                "revision": next.revision, "loadedAt": Date().ISO8601Format(), "columnIDs": next.columns.map(\.id)
+            ])
         }
-        if let data=try? Data(contentsOf:root.appendingPathComponent("news-archive.json")),data != lastArchiveBytes,
-           let value=try? JSONDecoder().decode(NewsArchive.self,from:data),value.items.count<=28 {
-            archive=value.items.filter{ $0.url.scheme=="https" && $0.url.host != nil && $0.url.user==nil && $0.url.password==nil }
-            lastArchiveBytes=data
-        }
-        if let bytes = try? Data(contentsOf:root.appendingPathComponent("daily-news.json")),
-           bytes != lastNewsBytes, let next = try? JSONDecoder().decode(DailyNews.self,from:bytes),
-           next.items.count <= 5, next.items.allSatisfy({ $0.url.scheme == "https" }) {
-            lastNewsBytes = bytes; news = next
-            let receipt = ["date":next.date,"messageID":next.messageID]
-            if let payload = try? JSONEncoder().encode(receipt) {
-                try? payload.write(to:root.appendingPathComponent(isRendering ? "qa-news-display-receipt.json":"news-display-receipt.json"),options:.atomic)
+        let unavailable = result.statusFailed || (result.snapshot.map { $0.revision < (snapshot?.revision ?? 0) } ?? false)
+        let message = unavailable ? (snapshot == nil ? "ממתינה לקובץ הסטטוס" : "לא ניתן לקרוא את העדכון האחרון") : nil
+        if error != message { error = message }
+        reloadTaskPreferences?(snapshot)
+        fillMissingArtwork()
+    }
+
+    private func writeReceipt(_ filename: String, _ values: [String: Any]) {
+        let url = directory.appendingPathComponent(filename)
+        io.async {
+            if let data = try? JSONSerialization.data(withJSONObject: values, options: .sortedKeys) {
+                try? data.write(to: url, options: .atomic)
             }
         }
-        do {
-            let bytes = try Data(contentsOf: statusURL)
-            if bytes != lastData {
-                let next = try decodeSnapshot(bytes)
-                if let old = snapshot, next.revision < old.revision {
-                    throw NSError(domain: "dot", code: 2, userInfo: [NSLocalizedDescriptionKey: "Older snapshot rejected"])
-                }
-                snapshot = next; lastData = bytes
-                // Receipt proves that the running view model consumed this exact revision.
-                let receipt: [String: Any] = ["revision": next.revision, "loadedAt": ISO8601DateFormatter().string(from: Date()), "columnIDs": next.columns.map(\.id)]
-                if let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]) {
-                    try? data.write(to: root.appendingPathComponent(isRendering ? "qa-display-receipt.json":"display-receipt.json"), options: .atomic)
-                }
+    }
+
+    func sourceImage(for article: URL, proposed: URL?) -> NSImage? {
+        proposed.flatMap { thumbnails[$0] } ?? artworkIndex[article].flatMap { thumbnails[$0] }
+    }
+
+    private func fillMissingArtwork() {
+        guard !isRendering, !isFixture, cacheProcess == nil,
+              let script = Bundle.main.url(forResource: "cache-news-images", withExtension: "py") else { return }
+        let current = (news?.items.prefix(3).map { ($0.url, $0.imageURL) } ?? []) +
+            (generalNews?.israel.prefix(3).map { ($0.url, $0.imageURL) } ?? [])
+        let older = archive.prefix(10).compactMap { story in story.imageURL.map { (story.url, Optional($0)) } }
+        let missing = Set((current + older).compactMap { sourceImage(for: $0.0, proposed: $0.1) == nil ? $0.0 : nil })
+        guard !missing.isEmpty, missing != lastCacheKey || Date().timeIntervalSince(lastCacheAt) >= 1800 else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-B", script.path, "--root", directory.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.cacheProcess = nil
+                self?.reload()
             }
-            error = nil
-        } catch {
-            self.error = snapshot == nil ? "אין עדיין עדכון זמין. ממתינה לקובץ הסטטוס." : "לא ניתן לקרוא את העדכון האחרון. מוצגת הגרסה התקינה האחרונה."
         }
+        lastCacheKey = missing
+        lastCacheAt = Date()
+        do { try process.run(); cacheProcess = process } catch { cacheProcess = nil }
     }
 }
 func dateText(_ date: Date) -> String {
@@ -553,60 +718,54 @@ struct WindowBackgroundDrag: NSViewRepresentable {
     func makeNSView(context:Context) -> BackgroundDragView { BackgroundDragView() }
     func updateNSView(_ view:BackgroundDragView,context:Context) { view.occupied = occupied }
 }
-/// Local cursor detection also works when native text fields and overlay layers
-/// own the mouse tracking areas. It never intercepts clicks or logs the cursor.
-@MainActor final class LocalHoverProbe:NSView {
-    private static let probes=NSHashTable<LocalHoverProbe>.weakObjects()
-    private static var timer:Timer?
-    private static var monitor:Any?
-    private static var physicalPoint:NSPoint?
-    private static var pointer:NSPoint?
-    private var inside:Bool?
-    var changed:(Bool)->Void = { _ in }
-    override func hitTest(_ point:NSPoint)->NSView? { nil }
+/// Native tracking works in the floating panel and follows the visible portion
+/// of each control when content scrolls or disclosure changes its frame.
+@MainActor final class LocalHoverProbe: NSView {
+    private var area: NSTrackingArea?
+    private var inside: Bool?
+    var changed: (Bool) -> Void = { _ in }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window==nil { Self.probes.remove(self);update(false);return }
-        Self.probes.add(self)
-        if Self.timer==nil {
-            let ticker=Timer(timeInterval:0.08,repeats:true) { _ in
-                MainActor.assumeIsolated { LocalHoverProbe.checkAll() }
-            }
-            Self.timer=ticker;RunLoop.main.add(ticker,forMode:.common)
-            Self.monitor=NSEvent.addLocalMonitorForEvents(matching:[.mouseMoved,.mouseEntered,.mouseExited,.leftMouseDown,.leftMouseUp,.leftMouseDragged,.rightMouseDown,.scrollWheel]) { event in
-                if let window=event.window,window.title==appDisplayName {
-                    MainActor.assumeIsolated {
-                        LocalHoverProbe.pointer=window.convertPoint(toScreen:event.locationInWindow)
-                        LocalHoverProbe.physicalPoint=NSEvent.mouseLocation
-                    }
-                }
-                return event
-            }
-        }
+        if window == nil { update(false) }
     }
-    private func update(_ value:Bool) {
-        if value != inside { inside=value;changed(value) }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let area { removeTrackingArea(area) }
+        let next = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways],
+                                  owner: self, userInfo: nil)
+        area = next
+        addTrackingArea(next)
+        DispatchQueue.main.async { [weak self] in self?.refreshPointer() }
     }
-    private static func checkAll() {
-        let views=probes.allObjects
-        guard !views.isEmpty else {
-            timer?.invalidate();timer=nil
-            if let monitor { NSEvent.removeMonitor(monitor);Self.monitor=nil }
-            pointer=nil;physicalPoint=nil;return
-        }
-        let physical=NSEvent.mouseLocation
-        if physicalPoint != physical { physicalPoint=physical;pointer=physical }
-        guard let point=pointer else { return }
-        for view in views {
-            guard let window=view.window,window.isVisible,window.frame.contains(point),!view.isHiddenOrHasHiddenAncestor else {
-                view.update(false);continue
-            }
-            let insideWindow=window.convertPoint(fromScreen:point)
-            let local=view.convert(insideWindow,from:nil)
-            view.update(view.bounds.contains(local) && view.visibleRect.contains(local))
-        }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
+        update(true)
+    }
+
+    override func mouseExited(with event: NSEvent) { update(false) }
+
+    private func refreshPointer() {
+        guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor else { update(false); return }
+        let point = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        update(visibleRect.contains(convert(point, from: nil)))
+    }
+
+    private func update(_ value: Bool) {
+        guard value != inside else { return }
+        inside = value
+        changed(value)
     }
 }
+
+private final class BoardHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 struct HoverProbe:NSViewRepresentable {
     let changed:(Bool)->Void
     func makeNSView(context:Context)->LocalHoverProbe { let view=LocalHoverProbe();view.changed=changed;return view }
@@ -716,6 +875,64 @@ private struct NewsDisclosure<Actions: View>: View {
     }
 }
 
+@MainActor private final class TaskDragMotion {
+    var source: TaskPin?
+    var branch: Set<String> = []
+    var point = CGPoint.zero
+    var cancelled = false
+
+    func reset() {
+        source = nil
+        branch.removeAll()
+        cancelled = false
+    }
+}
+
+private struct ScrollDuringTaskDrag: NSViewRepresentable {
+    let active: Bool
+    let scrolled: (CGFloat) -> Void
+
+    final class Probe: NSView {
+        private var timer: Timer?
+        var scrolled: ((CGFloat) -> Void)?
+
+        func track(_ active: Bool) {
+            if !active { timer?.invalidate(); timer = nil; return }
+            guard timer == nil else { return }
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scrollAtEdge() }
+            }
+            self.timer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+
+        private func scrollAtEdge() {
+            guard let scroll = enclosingScrollView, let window, let document = scroll.documentView else { return }
+            let clip = scroll.contentView
+            let size = clip.bounds.size
+            let cursor = clip.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+            let y = clip.isFlipped ? cursor.y - clip.bounds.minY : clip.bounds.maxY - cursor.y
+            guard cursor.x >= clip.bounds.minX, cursor.x <= clip.bounds.maxX, y >= -14, y <= size.height + 14 else { return }
+            let margin = min(48.0, size.height / 3)
+            let speed = y < margin ? -min(10, (margin - y) / 4) : y > size.height - margin ? min(10, (y - size.height + margin) / 4) : 0
+            guard speed != 0 else { return }
+            let previous = clip.bounds.origin
+            var desired = clip.bounds
+            desired.origin.y += document.isFlipped ? speed : -speed
+            let target = clip.constrainBoundsRect(desired).origin
+            guard target != previous else { return }
+            clip.scroll(to: target)
+            scroll.reflectScrolledClipView(clip)
+            let delta = target.y - previous.y
+            scrolled?(document.isFlipped ? delta : -delta)
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ probe: Probe, context: Context) { probe.scrolled = scrolled; probe.track(active) }
+    static func dismantleNSView(_ probe: Probe, coordinator: ()) { probe.track(false) }
+}
+
 struct CompactBoard: View {
     @EnvironmentObject private var drafts: DraftStore
     @EnvironmentObject private var undo: BoardUndo
@@ -727,13 +944,19 @@ struct CompactBoard: View {
     @State private var draggingList: String?
     @State private var listDrop: DirectDrop?
     @State private var measuredLists:[String:CGRect]=[:]
-    @State private var taskDropTarget: String?
+    @State private var taskDrop: TaskDropDestination?
+    @State private var taskRows: [TaskPin: CGRect] = [:]
+    @State private var draggedTask: TaskPin?
+    @State private var revealTaskDrop: TaskDropFocus?
+    @State private var dragMotion = TaskDragMotion()
     @State private var taskMoveFailure: String?
     @State private var dropTarget: String?
     @State private var showDropChoice = false
     @State private var taskQuery=""
     @FocusState private var keyboardFocus: TaskFocusID?
     @State private var lastTaskFocus: TaskFocusID?
+    @State private var focusBeforeSearch: TaskFocusID?
+    @State private var contentWidth: CGFloat = 420
     @State private var taskFocusOrder: [TaskFocusID] = []
     @State private var taskAddRequest: TaskAddRequest?
     @State private var openNewsDetail:URL?
@@ -758,6 +981,12 @@ struct CompactBoard: View {
                 .multilineTextAlignment(.trailing).environment(\.layoutDirection,.leftToRight).help("חיפוש בכל המשימות").accessibilityLabel("חיפוש בכל המשימות")
                 .focused($keyboardFocus, equals: .search)
                 .onSubmit { focusFirstTask() }
+                .onKeyPress(.downArrow) { focusFirstTask(); return .handled }
+                .onKeyPress(.escape) {
+                    if !taskQuery.isEmpty { taskQuery = ""; return .handled }
+                    if let focusBeforeSearch { keyboardFocus = focusBeforeSearch; return .handled }
+                    return .ignored
+                }
             if !taskQuery.isEmpty {
                 Button { taskQuery="" } label: { Image(systemName:"xmark.circle.fill").boardFont(10) }
                     .buttonStyle(.plain).help("ניקוי החיפוש").accessibilityLabel("ניקוי החיפוש")
@@ -770,7 +999,7 @@ struct CompactBoard: View {
         keyboardFocus = taskFocusOrder.first(where: {
             if case .row = $0 { return true }
             return false
-        }) ?? taskFocusOrder.first
+        }) ?? taskFocusOrder.first ?? .search
     }
     func moveKeyboardFocus(from id: TaskFocusID, by step: Int) {
         guard let index = taskFocusOrder.firstIndex(of: id) else { return }
@@ -778,6 +1007,21 @@ struct CompactBoard: View {
         if taskFocusOrder.indices.contains(next) { keyboardFocus = taskFocusOrder[next] }
         else if step > 0 { keyboardFocus = .search }
     }
+    private func restoreTaskFocus(visible: [TaskFocusID]) {
+        defer { taskFocusOrder = visible }
+        guard let oldFocus = keyboardFocus ?? lastTaskFocus, oldFocus != .search,
+              !visible.contains(oldFocus), delegate?.window.isKeyWindow == true,
+              !(NSApp.keyWindow?.firstResponder is NSTextView) else { return }
+        if let listID = oldFocus.listID, visible.contains(.list(listID)),
+           !visible.contains(where: { if case .row(let pin) = $0 { return pin.listID == listID }; return false }) {
+            keyboardFocus = .list(listID)
+        } else if let index = taskFocusOrder.firstIndex(of: oldFocus), !visible.isEmpty {
+            keyboardFocus = visible[min(index, visible.count - 1)]
+        } else {
+            keyboardFocus = visible.first ?? .search
+        }
+    }
+
     func addTaskFromKeyboard() {
         guard let lists = store.snapshot?.taskLists, !lists.isEmpty else { return }
         let available = layout.model.visibleTaskLists(lists.map(\.id))
@@ -823,38 +1067,99 @@ struct CompactBoard: View {
         guard let hit else { return }
         layout.update(undoName:"סידור רשימות") { _=$0.placeRelative(source,target:hit.id,after:hit.after,available:available,scope:"task-lists") }
     }
-    func transferTask(_ task:PageTask,from list:PageTaskList,value:DragGesture.Value,finished:Bool) -> Bool {
-        let destination=taskDropList(at:value.location,source:list.id,frames:measuredLists)
-        let movable=task.checkable != false && !task.conflict && store.snapshot?.taskPage != nil
-        if !finished {
-            taskDropTarget=movable ? destination:nil
-            return destination != nil
+    private func dropUnderPointer() -> TaskDropDestination? {
+        guard let source = dragMotion.source, !dragMotion.cancelled,
+              let proposal = taskDropDestination(at: dragMotion.point, lists: measuredLists, rows: taskRows,
+                                                 sourceList: source.listID, excluding: dragMotion.branch),
+              let snapshot = store.snapshot else { return nil }
+        let shown = edits.lists(snapshot.taskLists ?? [], revision: snapshot.revision)
+        guard let destination = shown.first(where: { $0.id == proposal.listID }),
+              proposal.listID == source.listID || destination.items.count + dragMotion.branch.count <= 100 else { return nil }
+        if let rowID = proposal.rowID {
+            guard let row = destination.items.first(where: { $0.id == rowID }), !row.missingSource, !row.conflict,
+                  proposal.relation != .child || !row.completed else { return nil }
         }
-        taskDropTarget=nil
-        guard let destination else { return false }
-        guard movable,let snapshot=store.snapshot else { return true }
-        let ids=Set(PageTaskTree(list.items).branch(task.id,in:list.items).map(\.id))
-        if drafts.hasTaskDraft(in:list.id,affecting:ids) {
-            taskMoveFailure="יש לסיים את העריכה או לשמור את הטיוטה לפני העברת הענף."
-            return true
+        return proposal
+    }
+
+    private func updateTaskDrop() {
+        let candidate = dropUnderPointer()
+        if taskDrop != candidate { taskDrop = candidate }
+    }
+
+    private func handleDrag(_ task: PageTask, from list: PageTaskList, value: DragGesture.Value, finished: Bool) {
+        let source = TaskPin(listID: list.id, taskID: task.id)
+        if dragMotion.source == nil && !finished {
+            let branch = Set(PageTaskTree(list.items).branch(task.id, in: list.items).map(\.id))
+            guard taskSearch.isEmpty, store.snapshot?.taskPage != nil, !task.conflict,
+                  !drafts.hasTaskDraft(in: list.id, affecting: branch) else { return }
+            dragMotion.source = source
+            dragMotion.branch = branch
+            draggedTask = source
         }
-        guard edits.moveTask(task.id,from:list.id,to:destination,snapshot:snapshot,currentSnapshot:{ [weak store] in store?.snapshot }) else {
-            taskMoveFailure=edits.error ?? "הרשימה או המשימה השתנתה. אפשר לנסות שוב אחרי שהנתונים יתעדכנו."
-            return true
+        guard dragMotion.source == source else { return }
+        dragMotion.point = value.location
+        if !finished { updateTaskDrop(); return }
+        defer { cancelTaskDrag(list.id) }
+        guard let target = dropUnderPointer(), let snapshot = store.snapshot else { return }
+        if drafts.hasTaskDraft(in: list.id, affecting: dragMotion.branch) {
+            taskMoveFailure = "יש לסיים את העריכה לפני העברת הענף."
+            return
         }
-        let rows=edits.lists(snapshot.taskLists ?? [],revision:snapshot.revision)
-            .first(where:{$0.id==destination})?.items ?? []
-        let roots=rows.filter { $0.parentID==nil && !$0.missingSource }.map(\.id)
-        layout.update { model in
-            if model.isPaneCollapsed("list:"+destination) { model.togglePane("list:"+destination) }
-            let scope=TaskPresentationDrag.scope(listID:destination,parentID:nil)
-            if model.presentationOrder?[scope] != nil,
-               let first=model.ordered(roots,scope:scope).first(where:{$0 != task.id}) {
-                _=model.reorder(task.id,before:first,available:roots,scope:scope)
+        let lists = edits.lists(snapshot.taskLists ?? [], revision: snapshot.revision)
+        guard let destination = lists.first(where: { $0.id == target.listID }) else { return }
+        let targetRows = TaskPresentationDrag.ordered(destination.items, listID: destination.id, layout: layout.model)
+        let anchor = target.rowID.flatMap { id in targetRows.first { $0.id == id } }
+        let parentID = target.relation == .child ? anchor?.id : anchor?.parentID
+        let allPeers = targetRows.filter { $0.parentID == parentID && !$0.missingSource }.map(\.id)
+        let peers = allPeers.filter { !dragMotion.branch.contains($0) }
+        let before: String?
+        switch target.relation {
+        case .list: before = peers.first
+        case .before: before = anchor?.id
+        case .after: before = anchor.flatMap { id in peers.drop(while: { $0 != id.id }).dropFirst().first }
+        case .child: before = nil
+        }
+        let scope = TaskPresentationDrag.scope(listID: target.listID, parentID: parentID)
+        if list.id == target.listID && task.parentID == parentID {
+            guard let anchor else { return }
+            layout.update(undoName: "סידור משימות") {
+                _ = $0.placeRelative(task.id, target: anchor.id, after: target.relation == .after,
+                                     available: allPeers, scope: scope)
+            }
+        } else {
+            let placement = TaskPlacement(parentID: parentID, beforeID: before)
+            guard edits.moveTask(task.id, from: list.id, to: target.listID, placement: placement,
+                                 snapshot: snapshot, currentSnapshot: { [weak store] in store?.snapshot }) else {
+                taskMoveFailure = edits.error ?? "מיקום היעד השתנה. אפשר לנסות שוב."
+                return
+            }
+            layout.update { model in
+                if model.isPaneCollapsed("list:" + target.listID) { model.togglePane("list:" + target.listID) }
+                if let parentID, model.isTaskCollapsed(parentID, listID: target.listID) {
+                    model.toggleTask(parentID, listID: target.listID)
+                }
+                if model.presentationOrder?[scope] != nil, let pivot = before ?? peers.last {
+                    _ = model.placeRelative(task.id, target: pivot, after: before == nil, available: peers + [task.id], scope: scope)
+                }
             }
         }
-        return true
+        revealTaskDrop = TaskDropFocus(pin: TaskPin(listID: target.listID, taskID: task.id))
     }
+
+    private func cancelTaskDrag(_ source: String) {
+        guard dragMotion.source?.listID == source else { return }
+        dragMotion.reset()
+        taskDrop = nil
+        draggedTask = nil
+    }
+
+    private func taskDragScrolled(_ distance: CGFloat) {
+        guard dragMotion.source != nil else { return }
+        dragMotion.point.y += distance
+        updateTaskDrop()
+    }
+
     @ViewBuilder func card(_ id: String, snapshot: Snapshot, compressed: Bool = false) -> some View {
         if let column = snapshot.columns.first(where: { $0.id == id }) {
             if id=="tasks", let lists=snapshot.taskLists,!lists.isEmpty {
@@ -863,9 +1168,11 @@ struct CompactBoard: View {
                     ForEach(allLists,id:\.self) { listID in
                         PageTasksCard(column:column,snapshot:snapshot,layout:layout,edits:edits,listDrag:{ value,finished in
                             moveTaskList(listID,value:value,finished:finished,available:lists.map(\.id))
-                        },moveAcrossLists:{ task,list,value,finished in
-                            transferTask(task,from:list,value:value,finished:finished)
-                        },currentSnapshot:{ [weak store] in store?.snapshot },
+                        },dragTask:{ task,list,value,finished in
+                            handleDrag(task, from: list, value: value, finished: finished)
+                        },cancelDrag: cancelTaskDrag, draggingTask: draggedTask,
+                          drop: taskDrop?.listID == listID ? taskDrop : nil, revealDrop: revealTaskDrop,
+                          currentSnapshot:{ [weak store] in store?.snapshot },
                         detach:{ layout.update { $0.move(id,before:nil) } },listID:listID,search:taskSearch,addRequest:taskAddRequest,addSibling:requestSibling)
                         .background {
                             GeometryReader { g in
@@ -878,7 +1185,7 @@ struct CompactBoard: View {
                             }
                         }
                         .overlay {
-                            if taskDropTarget==listID {
+                            if taskDrop?.listID == listID && taskDrop?.relation == .list {
                                 RoundedRectangle(cornerRadius:12).strokeBorder(mint,lineWidth:1.5)
                                     .allowsHitTesting(false).accessibilityHidden(true)
                             }
@@ -886,6 +1193,7 @@ struct CompactBoard: View {
                     }
                 }.coordinateSpace(name:"widget-task-lists")
                  .onPreferenceChange(DirectDragFrames.self) { measuredLists=$0 }
+                 .onPreferenceChange(TaskRowFrames.self) { taskRows = $0 }
                  .onDrop(of:[UTType.plainText],isTargeted:nil) { _ in target(id) }
             } else {
                 CompactCard(column:column,revision:snapshot.revision,edits:edits,draggable:{ provider(id) },detach:{ layout.update { $0.move(id,before:nil) } },compressed:compressed,folded:layout.model.isPaneCollapsed("column:"+id),toggleFold:{ layout.update { $0.togglePane("column:"+id) } })
@@ -935,10 +1243,6 @@ struct CompactBoard: View {
             }
         }
     }
-    func sourceThumbnail(_ url:URL) -> NSImage? {
-        guard url.scheme=="https",url.host != nil,url.user==nil,url.password==nil else { return nil }
-        return NSImage(contentsOf:cachedNewsThumbnail(url))
-    }
     func newsRatingButton(_ story: DailyNews.Story, positive: Bool) -> some View {
         let liked = positive && store.newsChoices.rating(for: story.url) == true
         let symbol = positive ? (liked ? "hand.thumbsup.fill" : "hand.thumbsup") : "hand.thumbsdown"
@@ -955,7 +1259,7 @@ struct CompactBoard: View {
     @ViewBuilder func newsLine(_ story:DailyNews.Story, prominent:Bool) -> some View {
         let expanded = openNewsDetail == story.url
         NewsDisclosure(title:story.visibleTitle,caption:story.detail,source:story.url.host() ?? "",detail:story.detail,url:story.url,
-                       image:prominent ? story.imageURL.flatMap(sourceThumbnail):nil,expanded:expanded,
+                       image:prominent ? store.sourceImage(for: story.url, proposed: story.imageURL) : nil,expanded:expanded,
                        toggle:{ openNewsDetail=expanded ? nil:story.url }) {
             if expanded {
                 HStack(spacing: 2) {
@@ -1011,7 +1315,7 @@ struct CompactBoard: View {
                 let date = expanded ? ISO8601DateFormatter().date(from:article.publishedAt):nil
                 let source = article.source + (date.map { " · " + dateText($0) } ?? "")
                 NewsDisclosure(title:article.title,caption:article.source,source:source,detail:article.summary ?? "",url:article.url,
-                               image:illustrated ? article.imageURL.flatMap(sourceThumbnail):nil,expanded:expanded,
+                               image:illustrated ? store.sourceImage(for: article.url, proposed: article.imageURL) : nil,expanded:expanded,
                                toggle:{ openNewsDetail=expanded ? nil:article.url }) { EmptyView() }
                     .id(article.url)
             }
@@ -1070,6 +1374,29 @@ struct CompactBoard: View {
     var body: some View {
         VStack(spacing:0) {
             CountdownBar(timer:countdown).padding(.horizontal,8).padding(.top,6)
+            if let notice = layout.sharedPreferenceNotice {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(notice).boardFont(9.5).foregroundStyle(.orange)
+                    if layout.hasSharedPreferenceConflicts {
+                        HStack {
+                            Button("שתף את ההעדפות שלי") {
+                                layout.chooseSharedPreferences(keepLocal: true, snapshot: store.snapshot,
+                                                               editing: drafts.hasUnfinishedEditing)
+                            }
+                            Button("קבל את ההעדפות המשותפות") {
+                                layout.chooseSharedPreferences(keepLocal: false, snapshot: store.snapshot,
+                                                               editing: drafts.hasUnfinishedEditing)
+                            }
+                        }.buttonStyle(.bordered).disabled(drafts.hasUnfinishedEditing)
+                    }
+                }.padding(8).frame(maxWidth: .infinity, alignment: .leading).occupiedRegion()
+            }
+            if edits.writeFailed || layout.writeFailed {
+                HStack {
+                    Text("השמירה המקומית ממתינה לניסיון נוסף")
+                    Button("נסה שוב") { edits.flush(); layout.retry() }
+                }.boardFont(10).foregroundStyle(.orange).padding(6)
+            }
             if let failure = undo.failure {
                 Text(failure).boardFont(9.5).foregroundStyle(.orange).padding(6)
             }
@@ -1113,11 +1440,22 @@ struct CompactBoard: View {
                         Text(store.error ?? "ממתינה לעדכון").boardFont(11).frame(maxWidth:.infinity)
                     }
                 }.frame(maxWidth:.infinity,alignment:.topLeading).padding(8)
+                    .background { ScrollDuringTaskDrag(active: draggedTask != nil || draggingList != nil, scrolled: taskDragScrolled) }
             }.scrollIndicators(.visible)
-            .onChange(of: keyboardFocus) { _, next in
+            .onChange(of: revealTaskDrop) { _, request in
+                guard let request else { return }
+                DispatchQueue.main.async {
+                    let focus = TaskFocusID.row(request.pin)
+                    scroll.scrollTo(focus)
+                    keyboardFocus = focus
+                }
+            }
+            .onChange(of: keyboardFocus) { oldFocus, next in
                 guard let next else { return }
                 lastTaskFocus = next
-                if next != .search { scroll.scrollTo(next) }
+                if next == .search {
+                    if let oldFocus, oldFocus != .search { focusBeforeSearch = oldFocus }
+                } else { scroll.scrollTo(next) }
             }
             .onChange(of:taskAddRequest) { _,request in
                 guard let request,request.afterID != nil else { return }
@@ -1131,8 +1469,18 @@ struct CompactBoard: View {
             searchFooter
         }.environment(\.boardScale,1.0)
         .environment(\.boardDensity, density)
-        .environment(\.taskKeyboard, TaskKeyboardNavigation(focus: $keyboardFocus, lastFocused: lastTaskFocus, move: moveKeyboardFocus))
-        .onPreferenceChange(TaskFocusOrder.self) { taskFocusOrder = $0 }
+        .environment(\.boardContentWidth, contentWidth)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
+        .environment(\.taskKeyboard, TaskKeyboardNavigation(focus: $keyboardFocus, lastFocused: lastTaskFocus,
+                                                            move: moveKeyboardFocus, editingSearch: !taskSearch.isEmpty))
+        .onPreferenceChange(TaskFocusOrder.self) { restoreTaskFocus(visible: $0) }
+        .onKeyPress(.escape) {
+            guard dragMotion.source != nil else { return .ignored }
+            dragMotion.cancelled = true
+            taskDrop = nil
+            draggedTask = nil
+            return .handled
+        }
         .onReceive(NotificationCenter.default.publisher(for: focusTaskSearch)) { _ in keyboardFocus = .search }
         .onReceive(NotificationCenter.default.publisher(for: addTaskShortcut)) { _ in addTaskFromKeyboard() }
         .onReceive(NotificationCenter.default.publisher(for: addTaskSibling)) { notice in
@@ -1195,7 +1543,11 @@ struct CompactBoard: View {
     private var edgeManager:EdgeWindowManager?
     private var dockDisplay:NSNumber?
     private var dockExpanded=false
-    private var dockAnimation:NSPanel?
+    private var dockAnimation: NSPanel?
+    private var dockTicker: Timer?
+    private var dockAnimationID = UUID()
+    private var requestedDockExpansion: Bool?
+    private var receiptWriter: SnapshotWriter<[String: Any]>?
     private var minimizingNeighbor: EdgeWindowManager.Neighbor?
     private var lastDockTrust=false
     private var lastDockState="off"
@@ -1206,6 +1558,7 @@ struct CompactBoard: View {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Read before launch callbacks update the receipt, preserving the user's last geometry.
         var previousFrame: NSRect?
+        var previousDockExpansion = false
         if !previewMode,
            let data = try? Data(contentsOf:root.appendingPathComponent("interaction-receipt.json")),
            let saved = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
@@ -1213,12 +1566,13 @@ struct CompactBoard: View {
            let x = frame["x"], let y = frame["y"], let w = frame["width"], let h = frame["height"],
            [x,y,w,h].allSatisfy({ $0.isFinite }), w > 0, h > 0 {
             previousFrame = NSRect(x:x,y:y,width:w,height:h)
+            previousDockExpansion = (saved["edgeDockEnabled"] as? Bool) == true && (saved["dockExpanded"] as? Bool) == true
         }
         countdown=CountdownStore(url:previewMode ? nil:root.appendingPathComponent("countdown.json"))
-        store = BoardStore(); layout = LayoutStore(url:root.appendingPathComponent(previewMode ? "qa-layout.json":"layout.json")); if previewMode {
+        store = BoardStore(); layout = LayoutStore(url:root.appendingPathComponent(previewMode ? "qa-layout.json":"layout.json"), background: !previewMode); if previewMode {
             if CommandLine.arguments.contains("--render-live-preview"), let bytes = try? Data(contentsOf:root.appendingPathComponent("layout.json")), let saved = try? JSONDecoder().decode(BoardLayout.self,from:bytes) { layout.model = saved }
             else { layout.model = BoardLayout() }
-        }; layout.reconcile(store.snapshot?.columns.map(\.id) ?? [])
+        }
         if CommandLine.arguments.contains("--render-live-preview") {
             for filename in ["local-edit-outbox.json","edit-acknowledgements.json"] {
                 if let bytes=try? Data(contentsOf:root.appendingPathComponent(filename)) { try? bytes.write(to:root.appendingPathComponent("qa-"+filename),options:.atomic) }
@@ -1227,7 +1581,13 @@ struct CompactBoard: View {
         edits = LocalEditStore(outboxURL:root.appendingPathComponent(previewMode ? "qa-local-edit-outbox.json":"local-edit-outbox.json"),acknowledgementURL:root.appendingPathComponent(previewMode ? "qa-edit-acknowledgements.json":"edit-acknowledgements.json"))
         drafts = DraftStore(url: root.appendingPathComponent(previewMode ? "qa-drafts.json" : "drafts.json"),
                             submitted: Set(edits.outbox.edits.map(\.id)))
+        if !previewMode {
+            store.watchTaskPreferences(in: layout, drafts: drafts) { [weak self] in
+                self?.window?.isKeyWindow == true
+            }
+        }
         edits.undo = boardUndo
+        edits.currentSnapshot = { [weak store] in store?.snapshot }
         layout.undo = boardUndo
         store.undo = boardUndo
         if !previewMode && layout.model.normalWindowConfigured != true {
@@ -1239,7 +1599,8 @@ struct CompactBoard: View {
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
         window.backgroundColor = NSColor(red:0.10,green:0.11,blue:0.13,alpha:1)
-        window.contentView = NSHostingView(rootView:CompactBoard(countdown:countdown,store:store,layout:layout,edits:edits)
+        window.acceptsMouseMovedEvents = true
+        window.contentView = BoardHostingView(rootView:CompactBoard(countdown:countdown,store:store,layout:layout,edits:edits)
             .environmentObject(edits).environmentObject(drafts).environmentObject(boardUndo))
         window.isReleasedWhenClosed = false; window.isMovable = true
         window.hasShadow = true; window.collectionBehavior = [.fullScreenPrimary,.fullScreenAllowsTiling]
@@ -1260,6 +1621,16 @@ struct CompactBoard: View {
         let undoItem = NSMenuItem(title:"ביטול פעולה",action:#selector(undoLatest),keyEquivalent:"z")
         undoItem.target = self
         editMenu.addItem(undoItem)
+        let redoItem = NSMenuItem(title: "ביצוע חוזר", action: #selector(redoLatest), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        redoItem.target = self
+        editMenu.addItem(redoItem)
+        let controlUndo = NSMenuItem(title: "ביטול פעולה", action: #selector(undoWithControl), keyEquivalent: "z")
+        controlUndo.keyEquivalentModifierMask = [.control]
+        controlUndo.target = self
+        controlUndo.allowsKeyEquivalentWhenHidden = true
+        controlUndo.isHidden = true
+        editMenu.addItem(controlUndo)
         let searchItem = NSMenuItem(title:"חיפוש במשימות",action:#selector(focusSearch),keyEquivalent:"f")
         searchItem.target = self
         editMenu.addItem(searchItem)
@@ -1286,7 +1657,7 @@ struct CompactBoard: View {
             dockDisplay=(window.screen ?? NSScreen.main)?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
             if layout.model.edgeDockWidth==nil { layout.update { $0.edgeDockWidth=Double(window.frame.width) } }
             setupEdgePanel()
-            showEdge(expanded:false,fitNeighbor:false)
+            showEdge(expanded:previousDockExpansion,fitNeighbor:false)
             refreshEdgeManager()
             NotificationCenter.default.addObserver(self,selector:#selector(screenGeometryChanged),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         } else { showBoard() }
@@ -1297,13 +1668,47 @@ struct CompactBoard: View {
         if CommandLine.arguments.contains("--render-group-suite") { renderGroupSuite() }
         if CommandLine.arguments.contains("--ui-tests") { runUITests() }
     }
-    @objc private func undoLatest() {
+    @objc private func undoLatest() { applyUndo(redo: false) }
+    @objc private func redoLatest() { applyUndo(redo: true) }
+    @objc private func undoWithControl() {
+        guard NSApp.keyWindow === window, !(window.firstResponder is NSTextView) else { return }
+        boardUndo.perform()
+    }
+
+    private func applyUndo(redo: Bool) {
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isEditable {
-            editor.undoManager?.undo()
-        } else {
-            boardUndo.perform()
+            if redo, editor.undoManager?.canRedo == true { editor.undoManager?.redo(); return }
+            if !redo, editor.undoManager?.canUndo == true { editor.undoManager?.undo(); return }
+            if editor.isFieldEditor || !editor.string.isEmpty || editor.hasMarkedText() { return }
+        }
+        boardUndo.perform(redo: redo)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard hasUnwrittenChanges else { return .terminateNow }
+        edits.flush()
+        store.assetEdits.flush()
+        drafts.retry()
+        layout.retry()
+        receiptWriter?.retry()
+        let deadline = Date().addingTimeInterval(3)
+        finishQuitting(sender, before: deadline)
+        return .terminateLater
+    }
+
+    private var hasUnwrittenChanges: Bool {
+        edits.hasUnwrittenEdits || drafts.hasUnwrittenDrafts || layout.hasUnwrittenLayout || store.hasUnwrittenNewsChoices || store.assetEdits.hasUnwrittenChanges
+    }
+
+    private func finishQuitting(_ sender: NSApplication, before deadline: Date) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self else { sender.reply(toApplicationShouldTerminate: false); return }
+            if !self.hasUnwrittenChanges { sender.reply(toApplicationShouldTerminate: true) }
+            else if Date() >= deadline { sender.reply(toApplicationShouldTerminate: false) }
+            else { self.finishQuitting(sender, before: deadline) }
         }
     }
+
     @objc private func focusSearch() {
         if !window.isVisible { showBoard() }
         NotificationCenter.default.post(name: focusTaskSearch, object: nil)
@@ -1387,50 +1792,87 @@ struct CompactBoard: View {
         edgeManager?.fitCaptured(neighbor)
         if opening && !openedTilingSettings { requestTilingPermission() }
     }
-    func animateEdge(expanded:Bool) {
-        guard dockEnabled, dockAnimation == nil, expanded != dockExpanded else { return }
-        let neighbor = edgeManager?.captureNeighbor()
-        guard let compact=dockFrames(expanded:false)?.dock, let full=dockFrames(expanded:true)?.dock,
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              let view=window.contentView else {
-            applyEdge(expanded: expanded, neighbor: neighbor);return
+    func animateEdge(expanded: Bool) {
+        guard dockEnabled, expanded != (requestedDockExpansion ?? dockExpanded),
+              let initial = dockFrames(expanded: dockExpanded), let destination = dockFrames(expanded: expanded) else { return }
+        let id = UUID()
+        dockAnimationID = id
+        dockTicker?.invalidate()
+        requestedDockExpansion = expanded
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if animate {
+            let proxy = dockAnimation ?? makeDockTransitionPanel(start: initial.dock)
+            let start = proxy.frame
+            dockAnimation = proxy
+            proxy.orderFrontRegardless()
+            window.orderOut(nil)
+            edgePanel?.orderOut(nil)
+            let started = ProcessInfo.processInfo.systemUptime
+            let ticker = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak proxy] tick in
+                MainActor.assumeIsolated {
+                    guard let self, let proxy, self.dockAnimationID == id else { tick.invalidate(); return }
+                    let elapsed = ProcessInfo.processInfo.systemUptime - started
+                    let progress = elapsed / EdgeGeometry.animationDuration
+                    proxy.setFrame(EdgeGeometry.interpolate(start, destination.dock, progress: progress), display: true)
+                    if progress >= 1 { self.finishDockAnimation(expanded: expanded) }
+                }
+            }
+            dockTicker = ticker
+            RunLoop.main.add(ticker, forMode: .common)
         }
-        if expanded { window.setFrame(full,display:false) }
-        view.layoutSubtreeIfNeeded()
-        guard view.bounds.width>2,view.bounds.height>2,
-              let rep=view.bitmapImageRepForCachingDisplay(in:view.bounds) else {
-            applyEdge(expanded: expanded, neighbor: neighbor);return
-        }
-        view.cacheDisplay(in:view.bounds,to:rep)
-        let image=NSImage(size:view.bounds.size);image.addRepresentation(rep)
-        let start=expanded ? compact:full, end=expanded ? full:compact
-        let panel=NSPanel(contentRect:start,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-        panel.backgroundColor=NSColor(red:0.075,green:0.09,blue:0.11,alpha:1)
-        panel.level = .floating;panel.hidesOnDeactivate=false;panel.hasShadow=false
-        panel.ignoresMouseEvents=true;panel.collectionBehavior=[.canJoinAllSpaces,.ignoresCycle]
-        let mask=NSView(frame:NSRect(origin:.zero,size:start.size));mask.wantsLayer=true;mask.layer?.masksToBounds=true
-        let thumbnail=NSImageView(frame:NSRect(x:start.width-full.width,y:0,width:full.width,height:full.height))
-        thumbnail.image=image;thumbnail.imageScaling = .scaleAxesIndependently;thumbnail.autoresizingMask = [.minXMargin]
-        mask.addSubview(thumbnail);panel.contentView=mask;dockAnimation=panel
-        panel.setFrame(start,display:true);panel.orderFrontRegardless()
-        window.orderOut(nil);edgePanel?.orderOut(nil)
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration=0.21; context.timingFunction=CAMediaTimingFunction(name:.easeInEaseOut)
-            panel.animator().setFrame(end,display:true)
-        } completionHandler: { [weak self,weak panel] in
-            MainActor.assumeIsolated {
-                guard let self,let panel,self.dockAnimation===panel else { return }
-                self.dockAnimation=nil
-                self.applyEdge(expanded: expanded, neighbor: neighbor)
-                panel.orderOut(nil)
+        if let manager = edgeManager, let screen = dockScreen(), let top = NSScreen.screens.first?.frame.maxY {
+            let frames = (EdgeGeometry.axRect(destination.left, primaryTop: top), EdgeGeometry.axRect(screen.frame, primaryTop: top))
+            manager.withNeighbor { [weak self, weak manager] neighbor in
+                guard self?.dockAnimationID == id else { return }
+                manager?.fitCaptured(neighbor, frames: frames, animated: animate)
             }
         }
+        if !animate { finishDockAnimation(expanded: expanded) }
     }
+
+    private func makeDockTransitionPanel(start: CGRect) -> NSPanel {
+        let panel = NSPanel(contentRect: start, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.hasShadow = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+        panel.backgroundColor = NSColor(red: 0.075, green: 0.09, blue: 0.11, alpha: 1)
+        panel.contentView = NSHostingView(rootView: EdgeTab(timer: countdown) { [weak self] in
+            guard let self, let expanded = self.requestedDockExpansion else { return }
+            self.animateEdge(expanded: !expanded)
+        }.ignoresSafeArea())
+        return panel
+    }
+
+    private func finishDockAnimation(expanded: Bool) {
+        dockTicker?.invalidate()
+        dockTicker = nil
+        dockAnimation?.orderOut(nil)
+        dockAnimation = nil
+        requestedDockExpansion = nil
+        applyEdge(expanded: expanded, neighbor: nil)
+    }
+
     @objc func openEdgeFromTab() { animateEdge(expanded:true) }
     func collapseEdgeFromBoard() { animateEdge(expanded:false) }
-    @objc func screenGeometryChanged() { if dockEnabled { showEdge(expanded:dockExpanded,fitNeighbor:false) } }
+    @objc func screenGeometryChanged() {
+        guard dockEnabled else { return }
+        if let requestedDockExpansion {
+            dockAnimationID = UUID()
+            finishDockAnimation(expanded: requestedDockExpansion)
+        } else {
+            showEdge(expanded: dockExpanded, fitNeighbor: false)
+        }
+    }
     @objc func toggleEdgeMode() {
         if dockEnabled {
+            dockAnimationID = UUID()
+            dockTicker?.invalidate()
+            dockTicker = nil
+            dockAnimation?.orderOut(nil)
+            dockAnimation = nil
+            requestedDockExpansion = nil
             layout.update { $0.edgeDockEnabled=false }
             edgePanel?.orderOut(nil); window.isMovable=true
             refreshEdgeManager();applyPin();showBoard()
@@ -1472,7 +1914,11 @@ struct CompactBoard: View {
         panel.contentView=NSHostingView(rootView:EditLinePopover(draft:draft,initialText:session.text,restored:restored,save:{ [weak self] text in
             guard let self else { return false }
             let saved=self.edits.saveDraft(draft,columnID:session.columnID,text:text,editID:session.id)
-            if saved { self.closeEditor(discard: true) };return saved
+            if saved {
+                self.drafts.finishSubmitted(session, journal: self.edits)
+                self.closeEditor(discard: true)
+            }
+            return saved
         },cancel:{ [weak self] in self?.closeEditor(discard: true) },draftChanged:{ [weak self] text in
             self?.drafts.update(session, text: text)
         },nextTask:draft.target == "pageTask" ? {
@@ -1605,7 +2051,13 @@ struct CompactBoard: View {
         if let visible=window.screen?.visibleFrame {
             verified["visibleScreen"]=["x":visible.minX,"y":visible.minY,"width":visible.width,"height":visible.height]
         }
-        if let data = try? JSONSerialization.data(withJSONObject:verified,options:.sortedKeys) { try? data.write(to:root.appendingPathComponent(previewMode ? "qa-interaction-receipt.json":"interaction-receipt.json"),options:.atomic) }
+        if receiptWriter == nil {
+            let url = root.appendingPathComponent(previewMode ? "qa-interaction-receipt.json" : "interaction-receipt.json")
+            receiptWriter = SnapshotWriter(label: "batsad.window-receipt", background: true) { value in
+                try JSONSerialization.data(withJSONObject: value, options: .sortedKeys).write(to: url, options: .atomic)
+            }
+        }
+        receiptWriter?.submit(verified) { _ in }
     }
     func windowShouldClose(_ sender:NSWindow)->Bool {
         if dockEnabled && sender===window { collapseEdgeFromBoard();return false }
@@ -1626,9 +2078,10 @@ struct CompactBoard: View {
             layout.update { $0.edgeDockWidth=Double(window.frame.width) }
             showEdge(expanded:true)
         }
+        recordInteraction("resize-ended")
     }
-    func windowDidResize(_ notification:Notification) { recordInteraction("resize") }
-    func windowDidMove(_ notification:Notification) { recordInteraction("move") }
+    func windowDidResize(_ notification: Notification) { if !window.inLiveResize { recordInteraction("resize") } }
+    func windowDidMove(_ notification: Notification) { recordInteraction("move") }
     func capture(_ filename:String) {
         guard let view = window.contentView else { return }; view.layoutSubtreeIfNeeded()
         guard let rep = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { return }
@@ -1670,7 +2123,11 @@ struct CompactBoard: View {
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool) -> Bool { showBoard(); return true }
 }
-if CommandLine.arguments.contains("--handoff-tests") {
+if CommandLine.arguments.contains("--interaction-tests") {
+    MainActor.assumeIsolated { do { try runInteractionTests() } catch { fputs("FAIL \(error)\n", stderr); exit(1) } }
+} else if CommandLine.arguments.contains("--asset-tests") {
+    MainActor.assumeIsolated { do { try runNotionAssetTests() } catch { fputs("FAIL \(error)\n",stderr); exit(1) } }
+} else if CommandLine.arguments.contains("--handoff-tests") {
     do { try runTaskHandoffTests() } catch { fputs("FAIL \(error)\n",stderr);exit(1) }
 } else if CommandLine.arguments.contains("--countdown-tests") {
     MainActor.assumeIsolated { runCountdownTests() }
@@ -1680,6 +2137,8 @@ if CommandLine.arguments.contains("--handoff-tests") {
     runNewsTests()
 } else if CommandLine.arguments.contains("--edit-tests") {
     MainActor.assumeIsolated { do { try runEditTests() } catch { fputs("FAIL \(error)\n",stderr); exit(1) } }
+} else if CommandLine.arguments.contains("--task-preferences-tests") {
+    MainActor.assumeIsolated { do { try runSharedPreferenceTests() } catch { fputs("FAIL \(error)\n",stderr);exit(1) } }
 } else if CommandLine.arguments.contains("--layout-tests") {
     do { try runLayoutTests() } catch { fputs("FAIL \(error)\n",stderr); exit(1) }
 } else if CommandLine.arguments.contains("--self-test") {

@@ -3,12 +3,12 @@
 
 Only emits connector operations; NEVER calls a network service. See PAGE_SYNC.md.
 """
-import argparse, copy, hashlib, html, json, os, pathlib, re, uuid
+import argparse, copy, hashlib, html, json, pathlib, re, uuid
 from html.parser import HTMLParser
 import publish
 import edits
-PAGE_ID=os.environ.get('DOT_PROGRESS_PAGE_ID', 'page_demo')
-BLOCK_ID=os.environ.get('DOT_PROGRESS_BLOCK_ID', '00000000-0000-4000-8000-000000000001')
+PAGE_ID='page_3d95d0e6a70c819198212ddbfd07e539'
+BLOCK_ID='80cb6567-8e16-4302-a27c-330ac22c409a'
 STATE='page-sync-state.json'
 JOURNAL='page-sync-transaction.json'
 LINE_BREAK=re.compile(r'<br\s*/?>',re.IGNORECASE)

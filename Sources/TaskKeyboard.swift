@@ -4,6 +4,11 @@ let focusTaskSearch = Notification.Name("dotProgress.focusTaskSearch")
 let addTaskShortcut = Notification.Name("dotProgress.addTaskShortcut")
 let addTaskSibling = Notification.Name("dotProgress.addTaskSibling")
 
+struct TaskDraftPosition: Equatable {
+    let parentID: String?
+    let afterID: String?
+}
+
 struct TaskAddRequest: Equatable {
     let listID: String
     var afterID: String? = nil
@@ -44,6 +49,7 @@ struct TaskFocusOrder: PreferenceKey {
     let focus: FocusState<TaskFocusID?>.Binding
     let lastFocused: TaskFocusID?
     let move: (TaskFocusID, Int) -> Void
+    let editingSearch: Bool
 }
 
 private struct TaskKeyboardKey: EnvironmentKey {
@@ -74,6 +80,11 @@ private struct TaskKeyboardTarget: ViewModifier {
                     return .handled
                 }
                 .preference(key: TaskFocusOrder.self, value: enabled ? [id] : [])
+                .onKeyPress(.escape) {
+                    guard navigation.editingSearch else { return .ignored }
+                    navigation.focus.wrappedValue = .search
+                    return .handled
+                }
                 .overlay {
                     if navigation.focus.wrappedValue == id && enabled {
                         RoundedRectangle(cornerRadius: 5).strokeBorder(mint, lineWidth: 1.5)

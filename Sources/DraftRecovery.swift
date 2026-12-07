@@ -16,10 +16,19 @@ struct LocalDraft: Codable, Identifiable {
     private var stored: [LocalDraft] = []
     private var active: [String: [String]] = [:]
     private var canWrite = true
+    private var submitting: Set<String> = []
+    private let writer: SnapshotWriter<[LocalDraft]>
     let url: URL
+    var hasUnfinishedEditing: Bool { !active.isEmpty || !stored.isEmpty || !canWrite }
 
-    init(url: URL, submitted: Set<String>) {
+    var hasUnwrittenDrafts: Bool { writer.hasWork }
+
+    init(url: URL, submitted: Set<String>, background: Bool = true) {
         self.url = url
+        writer = SnapshotWriter(label: "batsad.drafts", background: background) { entries in
+            try editEncoder().encode(entries).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
             stored = try editDecoder().decode([LocalDraft].self, from: Data(contentsOf: url))
@@ -66,9 +75,21 @@ struct LocalDraft: Codable, Identifiable {
         persist(next)
     }
 
+    func finishSubmitted(_ session: LocalDraft, journal: LocalEditStore) {
+        submitting.insert(session.id)
+        refresh()
+        journal.whenPersisted(session.id) { [weak self] in
+            guard let self else { return }
+            self.submitting.remove(session.id)
+            self.release(session, discard: true)
+        }
+    }
+
+    func retry() { writer.retry() }
+
     func release(_ session: LocalDraft, discard: Bool) {
         active[session.id] = nil
-        if discard && stored.contains(where: { $0.id == session.id }) {
+        if discard && !submitting.contains(session.id) && stored.contains(where: { $0.id == session.id }) {
             persist(stored.filter { $0.id != session.id })
         } else {
             refresh()
@@ -78,19 +99,15 @@ struct LocalDraft: Codable, Identifiable {
     private func persist(_ next: [LocalDraft]) {
         stored = next
         if canWrite {
-            do {
-                try editEncoder().encode(next).write(to: url, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-                writeFailed = false
-            } catch {
-                writeFailed = true
+            writer.submit(next) { [weak self] saved in
+                if self?.writeFailed == saved { self?.writeFailed = !saved }
             }
         }
         refresh()
     }
 
     private func refresh() {
-        let visible = stored.filter { active[$0.id] == nil }.reversed()
+        let visible = stored.filter { active[$0.id] == nil && !submitting.contains($0.id) }.reversed()
         if available.map(\.id) != visible.map(\.id) || available.map(\.text) != visible.map(\.text) {
             available = Array(visible)
         }

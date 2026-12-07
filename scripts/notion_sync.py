@@ -3,10 +3,11 @@
 
 import argparse
 import contextlib
+import datetime
 import fcntl
 import html
 import json
-import os
+import math
 import pathlib
 import re
 import sys
@@ -17,12 +18,12 @@ import page_sync
 import publish
 
 
-TASK_DATABASE = os.environ.get('DOT_PROGRESS_NOTION_TASK_DATABASE', 'https://app.notion.com/p/00000000000000000000000000000001')
-TASK_SOURCE = os.environ.get('DOT_PROGRESS_NOTION_TASK_SOURCE', 'collection://00000000-0000-0000-0000-000000000002')
-TASK_VIEW = os.environ.get('DOT_PROGRESS_NOTION_TASK_VIEW', 'view://00000000-0000-0000-0000-000000000003')
-ASSET_DATABASE = os.environ.get('DOT_PROGRESS_NOTION_ASSET_DATABASE', 'https://app.notion.com/p/00000000000000000000000000000004')
-ASSET_SOURCE = os.environ.get('DOT_PROGRESS_NOTION_ASSET_SOURCE', 'collection://00000000-0000-0000-0000-000000000005')
-ASSET_VIEW = os.environ.get('DOT_PROGRESS_NOTION_ASSET_VIEW', 'view://00000000-0000-0000-0000-000000000006')
+TASK_DATABASE = 'https://app.notion.com/p/42da40b0f10b819db78eccecc7d71622'
+TASK_SOURCE = 'collection://42da40b0-f10b-81e9-a499-000bd3152749'
+TASK_VIEW = 'view://42da40b0-f10b-81b5-9d15-000c5a1f65a4'
+ASSET_DATABASE = 'https://app.notion.com/p/d357c519900548509bb888d109e794b6'
+ASSET_SOURCE = 'collection://c2e1386f-df3d-428c-b032-0fadb813fca8'
+ASSET_VIEW = 'view://dd92a478-6f6b-4d52-aeff-34437aa840be'
 
 ROW_ID = 'מזהה dot'
 TITLE = 'משימה'
@@ -43,7 +44,17 @@ ASSET_STATUS = 'סטטוס'
 ASSET_ARCHIVED = 'ארכיון'
 ASSET_EDIT_PROPERTIES = {'title': 'נכס', 'status': ASSET_STATUS, 'price': 'מחיר',
                          'transaction': ASSET_TRANSACTION, 'owner': ASSET_OWNER,
-                         'nextStep': 'הפעולה הבאה', 'notes': ASSET_NOTES}
+                         'nextStep': 'הפעולה הבאה', 'notes': ASSET_NOTES,
+                         'publicationCount': 'פרסומים', 'date': 'תאריך',
+                         'approvedCopy': 'עדכון מלל מאושר', 'approvedPhotos': 'עדכון תמונות מאושר',
+                         'publicationLog': 'יומן פרסומים', 'publicationPlan': 'תוכנית פרסום',
+                         'photos': 'תמונות נכס'}
+ASSET_DATE_KEYS = ('date:תאריך:start', 'date:תאריך:end', 'date:תאריך:is_datetime')
+ASSET_LINKS = {'approvedCopy', 'approvedPhotos'}
+ASSET_REFERENCES = {'publicationLog', 'publicationPlan', 'photos'}
+ASSET_LEGACY_PROPERTIES = [*ASSET_FIELDS, ASSET_NOTES, ASSET_OWNER]
+ASSET_READ_PROPERTIES = [*ASSET_EDIT_PROPERTIES.values(), 'נוסף בתאריך']
+ASSET_LEGACY_FIELDS = {field for field, prop in ASSET_EDIT_PROPERTIES.items() if prop in ASSET_LEGACY_PROPERTIES}
 ASSET_EDIT_FILE = 'notion-asset-edits.json'
 OPEN, DONE, HEADING, REMOVED = 'פתוחה', 'הושלמה', 'כותרת', 'הוסרה'
 ASSET_CACHE = 'notion-assets.json'
@@ -159,6 +170,77 @@ def asset_source(row, prop):
     return value or ''
 
 
+def asset_field(row, field):
+    prop = ASSET_EDIT_PROPERTIES[field]
+    if field == 'date':
+        return '\n'.join(row[k] for k in ASSET_DATE_KEYS[:2] if row.get(k))
+    if field == 'publicationCount':
+        value = row.get(prop)
+        if value is None:
+            return ''
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError('invalid publication count')
+        return str(int(value)) if int(value) == value else str(value)
+    if field in ASSET_REFERENCES:
+        values = json.loads(asset_source(row, prop) or '[]')
+        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+            raise ValueError('invalid asset reference list')
+        return '\n'.join(values)
+    return asset_source(row, prop)
+
+
+def asset_compare(field, value):
+    if field == 'publicationCount':
+        return float(value) if value else None
+    if field in ASSET_REFERENCES:
+        return tuple(line.strip() for line in value.splitlines() if line.strip())
+    return asset_text(value) if field not in ASSET_LINKS | {'date'} else value
+
+
+def asset_properties(field, value, base=''):
+    prop = ASSET_EDIT_PROPERTIES[field]
+    if field == 'date':
+        parts = value.splitlines()
+        if len(parts) > 2:
+            raise ValueError('enter a start date and optional end date')
+        for part in parts:
+            if 'T' in part:
+                datetime.datetime.fromisoformat(part.replace('Z', '+00:00'))
+            else:
+                datetime.date.fromisoformat(part)
+        if len(parts) == 2 and ('T' in parts[0]) != ('T' in parts[1]):
+            raise ValueError('date range must use matching date formats')
+        start, end = (parts + [None, None])[:2]
+        return dict(zip(ASSET_DATE_KEYS, (start, end, int('T' in start) if start else None)))
+    if field == 'publicationCount':
+        count = float(value) if value else None
+        if count is not None and not 0 <= count <= 2**53 - 1:
+            raise ValueError('invalid publication count')
+        return {prop: count}
+    if field in ASSET_REFERENCES:
+        values = [line.strip() for line in value.splitlines() if line.strip()]
+        if len(values) > 1000 or len(values) != len(set(values)):
+            raise ValueError('use up to 1,000 distinct reference links')
+        for link in values:
+            if field == 'photos':
+                if link in base.splitlines():
+                    continue
+                if urlsplit(publish.safe_url(link)).scheme != 'https':
+                    raise ValueError('use an HTTPS photo link')
+            else:
+                notion_page_id(link)
+        return {prop: values}
+    if field in ASSET_LINKS and value:
+        publish.safe_url(value)
+    if field == 'title' and not asset_text(value):
+        raise ValueError('asset title is required')
+    if field == 'transaction' and value not in ('', *ASSET_TYPES):
+        raise ValueError('unknown Notion asset transaction type')
+    if len(value.encode('utf-16-le')) > 4000:
+        raise ValueError('asset field exceeds the Notion text limit')
+    return {prop: value or None}
+
+
 @contextlib.contextmanager
 def asset_edit_lock(root):
     with (root / '.notion-asset-edits.lock').open('a') as lock:
@@ -178,10 +260,7 @@ def validate_asset_edits(state):
             raise ValueError('invalid asset edit')
         if edit['operation'] == 'archive' and edit['value'] != ASSET_ARCHIVED:
             raise ValueError('invalid archive edit')
-        if edit['operation'] == 'transaction' and edit['value'] not in ('', *ASSET_TYPES):
-            raise ValueError('unknown Notion asset transaction type')
-        if len(edit['value'].encode('utf-16-le')) > 4000:
-            raise ValueError('asset field exceeds the Notion text limit')
+        asset_properties('status' if edit['operation'] == 'archive' else edit['operation'], edit['value'], edit['base'])
         seen.add(str(uuid.UUID(edit['id'])))
 
 
@@ -265,14 +344,97 @@ def asset_duplicate_receipt(root, request_id, destination_id=None):
         return result
 
 
-def reconcile_asset_edits(edits, rows):
+def asset_creation_properties(fields):
+    if (not isinstance(fields, dict) or not fields.get('title')
+            or not set(fields) <= ASSET_EDIT_PROPERTIES.keys()
+            or not all(isinstance(value, str) for value in fields.values())):
+        raise ValueError('invalid asset creation fields')
+    if asset_text(fields.get('status', '')) == ASSET_ARCHIVED:
+        raise ValueError('new asset must be active')
+    properties = {}
+    for field, value in fields.items():
+        if value:
+            properties.update(asset_properties(field, value))
+    return properties
+
+
+def asset_creations(state):
+    values = state.get('creations', [])
+    if not isinstance(values, list):
+        raise ValueError('invalid asset creation queue')
+    ids, destinations = set(), set()
+    for entry in values:
+        identifier = str(uuid.UUID(entry['id']))
+        if identifier in ids:
+            raise ValueError('repeated asset creation request')
+        ids.add(identifier)
+        asset_creation_properties(entry['fields'])
+        if entry.get('startedAt'):
+            publish.timestamp(entry['startedAt'])
+        if entry.get('destinationID'):
+            dest = str(uuid.UUID(entry['destinationID']))
+            if not entry.get('startedAt') or dest in destinations:
+                raise ValueError('invalid asset creation receipt')
+            destinations.add(dest)
+    return values
+
+
+def plan_asset_creations(requests, rows):
+    remaining, ready = [], []
+    for entry in requests:
+        request = dict(entry)
+        if request.get('destinationID'):
+            if str(uuid.UUID(request['destinationID'])) in rows:
+                continue
+        elif request.get('startedAt'):
+            request['issue'] = 'unverified'
+        else:
+            ready.append({'request_id': str(uuid.UUID(request['id']))})
+        remaining.append(request)
+    return remaining, ready
+
+
+def asset_creation_receipt(root, request_id, destination_id=None):
+    request_id = str(uuid.UUID(request_id))
+    with asset_edit_lock(root):
+        path = root / ASSET_EDIT_FILE
+        state = page_sync.load(path)
+        validate_asset_edits(state)
+        request = next((e for e in asset_creations(state) if str(uuid.UUID(e['id'])) == request_id), None)
+        if request is None:
+            raise ValueError('missing queued asset creation')
+        if destination_id:
+            destination = str(uuid.UUID(destination_id))
+            existing = request.get('destinationID')
+            if not request.get('startedAt') or (existing and str(uuid.UUID(existing)) != destination):
+                raise ValueError('invalid result for this asset creation')
+            request['destinationID'] = destination
+            result = {'status': 'recorded', 'request_id': request_id, 'destination_id': destination}
+        else:
+            if request.get('startedAt'):
+                raise ValueError('creation already started; verify its result before taking further action')
+            request['startedAt'] = publish.stamp()
+            result = {'status': 'started', 'request_id': request_id, 'data_source_id': ASSET_SOURCE,
+                      'properties': asset_creation_properties(request['fields'])}
+        request.pop('issue', None)
+        asset_creations(state)
+        publish.atomic_json(path, state)
+        return result
+
+
+def reconcile_asset_edits(edits, rows, write_fields=None):
     grouped = {}
     for edit in edits:
         field = 'status' if edit['operation'] == 'archive' else edit['operation']
-        prop = ASSET_EDIT_PROPERTIES[field]
-        grouped.setdefault((edit['assetID'].lower(), prop), []).append(dict(edit))
+        grouped.setdefault((edit['assetID'].lower(), field), []).append(dict(edit))
     pending, updates, blocked = [], {}, set()
-    for (page_id, prop), group in sorted(grouped.items(), key=lambda pair: pair[0][1] == ASSET_STATUS):
+    for (page_id, field), group in sorted(grouped.items(), key=lambda pair: pair[0][1] == 'status'):
+        prop = ASSET_EDIT_PROPERTIES[field]
+        if write_fields is not None and field not in write_fields:
+            pending.extend(group)
+            if field != 'status':
+                blocked.add(page_id)
+            continue
         row = rows.get(page_id)
         archiving = prop == ASSET_STATUS and asset_text(group[-1]['value']) == ASSET_ARCHIVED
         issue = None
@@ -281,9 +443,9 @@ def reconcile_asset_edits(edits, rows):
         elif prop not in row and prop not in (ASSET_STATUS, ASSET_NOTES):
             issue = 'unavailable'
         else:
-            actual = asset_source(row, prop)
+            actual = asset_field(row, field)
             reflected = next((i for i in range(len(group) - 1, -1, -1)
-                              if asset_text(actual) == asset_text(group[i]['value'])), None)
+                              if asset_compare(field, actual) == asset_compare(field, group[i]['value'])), None)
             if reflected is not None:
                 group = group[reflected + 1:]
                 if not group:
@@ -299,8 +461,11 @@ def reconcile_asset_edits(edits, rows):
                 update = updates.setdefault(page_id, {'page_id': page_id, 'url': row['url'],
                                                       'expected': {ASSET_STATUS: asset_source(row, ASSET_STATUS)},
                                                       'properties': {}, 'editIDs': []})
-                update['expected'][prop] = actual
-                update['properties'][prop] = group[-1]['value'] or None
+                properties = asset_properties(field, group[-1]['value'], actual)
+                update['expected'].update({key: row.get(key) for key in properties})
+                if field not in ASSET_REFERENCES | {'publicationCount', 'date'}:
+                    update['expected'][prop] = actual
+                update['properties'].update(properties)
                 update['editIDs'].extend(edit['id'] for edit in group)
         if issue and prop != ASSET_STATUS:
             blocked.add(page_id)
@@ -314,7 +479,7 @@ def reconcile_asset_edits(edits, rows):
     return [surviving[e['id']] for e in edits if e['id'] in surviving], list(updates.values())
 
 
-def import_assets(root, envelope, plan=False):
+def import_assets(root, envelope, plan=False, writer='all'):
     observed = envelope.get('observedAt')
     observed_date = publish.timestamp(observed)
     rows = connector_rows(envelope, ASSET_VIEW)
@@ -326,10 +491,12 @@ def import_assets(root, envelope, plan=False):
         raise ValueError('include the Notion notes property in the asset read')
     if notes_included and any(ASSET_NOTES not in row for row in rows):
         raise ValueError('Notion asset read omitted the notes property')
+    if writer == 'extended' and not set(ASSET_READ_PROPERTIES).issubset(properties):
+        raise ValueError('extended asset sync requires the configured complete property read')
     items, records = [], {}
     for source in rows:
         # A requested empty select or text field can be absent from view results.
-        row = {prop: None for prop in (ASSET_TRANSACTION, ASSET_OWNER) if prop in properties} | source
+        row = dict.fromkeys(properties) | source
         link = row.get('url')
         page_id = notion_page_id(link)
         if page_id in records:
@@ -345,8 +512,10 @@ def import_assets(root, envelope, plan=False):
         if notes_included:
             item['notesSource'] = asset_source(row, ASSET_NOTES)
             item['notes'] = asset_text(item['notesSource'])
-        item['rawFields'] = {field: asset_source(row, prop) for field, prop in ASSET_EDIT_PROPERTIES.items()
+        item['rawFields'] = {field: asset_field(row, field) for field, prop in ASSET_EDIT_PROPERTIES.items()
                              if prop in row and (prop != ASSET_NOTES or notes_included)}
+        if 'נוסף בתאריך' in properties:
+            item['createdDisplay'] = 'מחושב ב־Notion'
         items.append(item)
     data = {'schemaVersion': 1, 'sourceURL': ASSET_DATABASE, 'observedAt': observed, 'items': items}
     info = {'assets': len(items), 'archived': len(records) - len(items), 'observedAt': observed}
@@ -362,24 +531,44 @@ def import_assets(root, envelope, plan=False):
                 if 'notesSource' in prior:
                     item.update(notesSource=prior['notesSource'], notes=prior['notes'])
                     item['rawFields']['notes'] = prior['notesSource']
+        if previous:
+            old_items = {item['id']: item for item in previous['items']}
+            for item in items:
+                old = old_items.get(item['id'], {})
+                for field, value in old.get('rawFields', {}).items():
+                    if ASSET_EDIT_PROPERTIES.get(field) not in properties:
+                        item['rawFields'].setdefault(field, value)
+                if 'נוסף בתאריך' not in properties and 'createdDisplay' in old:
+                    item['createdDisplay'] = old['createdDisplay']
         edit_path = root / ASSET_EDIT_FILE
         state = page_sync.load(edit_path) if notes_included and edit_path.is_file() else None
-        remaining, updates, duplicates, ready = [], [], [], []
+        remaining, updates, duplicates, ready, creations, create = [], [], [], [], [], []
         if state is not None:
             validate_asset_edits(state)
-            remaining, updates = reconcile_asset_edits(state['edits'], records)
+            write_fields = None
+            if writer == 'legacy':
+                write_fields = ASSET_LEGACY_FIELDS
+            elif writer == 'extended':
+                write_fields = ASSET_EDIT_PROPERTIES.keys() - ASSET_LEGACY_FIELDS
+            remaining, updates = reconcile_asset_edits(state['edits'], records, write_fields)
             duplicates, ready = plan_asset_duplicates(asset_duplicates(state), records, remaining)
+            creations, create = plan_asset_creations(asset_creations(state), records)
         publish.atomic_json(dest, data)
-        if state is not None and (remaining != state['edits'] or duplicates != state.get('duplicates', [])):
+        if state is not None and (remaining != state['edits'] or duplicates != state.get('duplicates', [])
+                                  or creations != state.get('creations', [])):
             state['edits'] = remaining
             if 'duplicates' in state or duplicates:
                 state['duplicates'] = duplicates
+            if 'creations' in state or creations:
+                state['creations'] = creations
             publish.atomic_json(edit_path, state)
         if notes_included:
-            info.update(pending=len(remaining) + len(duplicates), conflicts=sum(bool(edit.get('issue')) for edit in remaining + duplicates))
+            pending = remaining + duplicates + creations
+            info.update(pending=len(pending), conflicts=sum(bool(edit.get('issue')) for edit in pending))
         if plan:
             info['update'] = updates
             info['duplicate'] = ready
+            info['create'] = [] if writer == 'legacy' else create
     return info
 
 
@@ -403,7 +592,10 @@ def sync_tasks(root, payload, verify):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=pathlib.Path, default=publish.ROOT)
-    parser.add_argument('command', choices=('config', 'assets', 'assets-plan', 'asset-duplicate-start', 'asset-duplicate-record', 'tasks-plan', 'tasks-verify'))
+    parser.add_argument('--asset-writer', choices=('legacy', 'extended'), default='legacy')
+    parser.add_argument('command', choices=('config', 'assets', 'assets-plan', 'asset-duplicate-start',
+                                            'asset-duplicate-record', 'asset-create-start', 'asset-create-record',
+                                            'tasks-plan', 'tasks-verify'))
     parser.add_argument('input', nargs='?', type=argparse.FileType('r'), default=sys.stdin)
     parser.add_argument('--request-id')
     parser.add_argument('--destination-id')
@@ -413,13 +605,19 @@ def main():
             result = {'tasks': {'database': TASK_DATABASE, 'dataSource': TASK_SOURCE,
                                 'view': TASK_VIEW, 'properties': TASK_FIELDS},
                       'assets': {'database': ASSET_DATABASE, 'dataSource': ASSET_SOURCE,
-                                'view': ASSET_VIEW, 'properties': [*ASSET_FIELDS, ASSET_NOTES, ASSET_OWNER]}}
+                                'view': ASSET_VIEW, 'properties': ASSET_LEGACY_PROPERTIES,
+                                'extendedProperties': ASSET_READ_PROPERTIES, 'pageSize': 4}}
         elif args.command in ('assets', 'assets-plan'):
-            result = import_assets(args.root, json.load(args.input), plan=args.command == 'assets-plan')
+            result = import_assets(args.root, json.load(args.input), plan=args.command == 'assets-plan',
+                                   writer=args.asset_writer)
         elif args.command in ('asset-duplicate-start', 'asset-duplicate-record'):
             if not args.request_id or (args.command == 'asset-duplicate-record') != bool(args.destination_id):
                 parser.error('provide --request-id and --destination-id only when recording a result')
             result = asset_duplicate_receipt(args.root, args.request_id, args.destination_id)
+        elif args.command in ('asset-create-start', 'asset-create-record'):
+            if not args.request_id or (args.command == 'asset-create-record') != bool(args.destination_id):
+                parser.error('provide --request-id and --destination-id only when recording a result')
+            result = asset_creation_receipt(args.root, args.request_id, args.destination_id)
         else:
             result = sync_tasks(args.root, json.load(args.input), args.command == 'tasks-verify')
         print(json.dumps(result, ensure_ascii=False))

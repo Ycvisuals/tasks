@@ -4,9 +4,9 @@ The native app contains no account credentials and makes no Page API calls. The 
 
 ## Source and scope
 
-Set `DOT_PROGRESS_PAGE_ID` and `DOT_PROGRESS_BLOCK_ID` to your authorized Page and task-table block before syncing. Defaults are synthetic identifiers for testing.
+Canonical Page: https://chatgpt.com/space/page_3d95d0e6a70c819198212ddbfd07e539
 
-Only the configured task-table block is imported/edited. The current four cells are משרד, אישי, סידורים and אוטומציות. The parser supports the observed three-line Markdown table with rich HTML cells. Context paragraphs, formatting, parent task headings and nested checkboxes are preserved. Project and archive blocks are never included in an emitted write. All existing snapshot `columns`, including CRM and WhatsApp, remain unchanged by Page synchronization.
+Only task-table block `80cb6567-8e16-4302-a27c-330ac22c409a` is imported/edited. The current four cells are משרד, אישי, סידורים and אוטומציות. The parser supports the observed three-line Markdown table with rich HTML cells. Context paragraphs, formatting, parent task headings and nested checkboxes are preserved. Project and archive blocks are never included in an emitted write. All existing snapshot `columns`, including CRM and WhatsApp, remain unchanged by Page synchronization.
 
 Task-list titles are limited to 120 characters, row labels to 2000 and rows to 100 per list. Unknown structure, ambiguous identities and complex rich labels fail closed or produce a conflict. The planner never flattens the Page into a newly generated table.
 
@@ -26,18 +26,20 @@ Outbox schemaVersion 2 accepts existing v1 edits unchanged alongside new records
 | --- | --- | --- |
 | pageTask | replace | listID,rowID,basePageHash,baseText,text |
 | pageTask | add | listID,rowID (new UUID),basePageHash,text,parentID?,afterID?; baseText absent/null |
-| pageTask | move | listID,rowID,basePageHash,baseText,move |
 | pageTask | setCompleted | listID,rowID,basePageHash,baseCompleted,completed |
+| pageTask | move | source listID,rowID,baseText,text,basePageHash,move |
 | pageList | rename | listID,basePageHash,baseText,text |
 | columnTitle | rename | columnID,baseText,text |
 
 Extra compatibility fields such as columnID, rowID on a list title, section or text on a checkbox are permitted. `parentID` identifies the parent of a nested addition. `afterID` identifies a preceding sibling at that same level. Task text can contain newlines, which are stored as `<br>` in the label paragraph to preserve the Markdown table structure.
 
+Dropping a task on another list or indenting it with Tab queues one move for the branch. Its `move` record contains `destinationListID` and `branchIDs`, with optional `sourceParentID`, `parentID`, and `beforeID` for the original location and placement. Within a list, the operation changes the parent. Prepare includes earlier pending edits affecting the branch and relevant anchors. Read the guarded table back before finalization. The move retains every task ID, so the Notion mirror can update the list and parent fields on existing records. Undo queues the reverse move using the same guarded workflow.
+
 Acknowledgements retain their original schema. Page acknowledgements add `pageHash`. A Page edit cannot be acknowledged through `edits.py apply`; that command explicitly rejects it. Use `edits.py apply` for legacy rows, or a separate batch for columnTitle edits. Neither path rewrites the immutable outbox.
 
 ## Scheduler sequence
 
-Use absolute paths or work from `~/dot-progress`. Commands below write bridge transaction state; only finalize publishes the snapshot and acknowledgements. Never supply a synthetic or old fixture as production Page evidence.
+Use absolute paths or work from `/Users/yotamcohen/dot-progress`. Commands below write bridge transaction state; only finalize publishes the snapshot and acknowledgements. Never supply a synthetic or old fixture as production Page evidence.
 
 1. Read current `status.json` and run `python3 scripts/edits.py list-pending`.
 2. Inspect `python3 scripts/page_sync.py status` before starting anything new. If a transaction is unfinished, recover it first; do not overwrite it.
@@ -100,7 +102,7 @@ Canonical normalization that changes the intended byte representation also requi
 
 ## Validation
 
-Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`. Page tests use a synthetic task-table fixture and temporary roots only. They do not contact Pages or modify production JSON. Coverage includes actual nested tasks, markup preservation, unsafe field/identity cases, concurrent Page edits, outbox appends, hash/revision guards, unknown writes, rejected-write rebasing, and crashes between Page verification, publication and acknowledgement.
+Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`. Page tests use a freshly read task-table fixture and temporary roots only. They do not contact Pages or modify production JSON. Coverage includes actual nested tasks, markup preservation, unsafe field/identity cases, concurrent Page edits, outbox appends, hash/revision guards, unknown writes, rejected-write rebasing, and crashes between Page verification, publication and acknowledgement.
 
 The connected Page write/readback round trip is an integration check performed by the authorized root when an actual user edit is ready; unit tests alone do not demonstrate that remote write path.
 
@@ -117,7 +119,3 @@ Cmd+Z can queue a `pageTask/undoDelete` tied to the exact original deletion ID. 
 A deliberate widget add under a parent uses `pageTask/add` with `parentID` and a new child ID. Include pending parent predecessors in the same transaction if required. The planner writes into that exact parent's existing unordered list, or creates one after its label, with no change to sibling content or IDs. A missing or ambiguous parent is a conflict, never a new root task. The ordinary expected-hash operation and exact readback govern the write. Branch collapse remains a local view preference and never changes Page content.
 
 Enter in a task editor queues the current text and opens a sibling. The sibling addition carries `afterID` and, when nested, the same `parentID`. Prepare pending edits to the anchor in sequence with the addition. The planner inserts after the anchor's complete list item and reports a conflict if the anchor can no longer be verified under the requested parent. Shift+Enter stays within the current label.
-
-### Moving a task branch
-
-Dragging a task to another list and pressing Tab to nest it both queue a branch move. The move records the destination list, exact branch IDs, and relevant parent and sibling anchors. The bridge checks the identities and preserves the existing row markup and links. Undo queues the reverse move under the same source checks.

@@ -150,6 +150,92 @@ class NotionSyncTests(unittest.TestCase):
         self.assertEqual(operations, [])
         self.assertEqual([(e['value'], e['issue']) for e in remaining], [('Local', 'changed'), ('ארכיון', 'fields')])
 
+    def test_extended_asset_fields_use_typed_patch_and_readback(self):
+        link, relation = page_url(), page_url()
+        identifier = sync.notion_page_id(link)
+        title = 'Sample, חיפה'
+        old_photo = 'file://existing-attachment'
+        new_photo = 'https://example.org/photo.jpg'
+        record = {'url': link, 'נכס': title, 'הערות': '', 'סטטוס': 'פעיל', 'פרסומים': 2,
+                  'date:תאריך:start': '2026-12-04', 'date:תאריך:is_datetime': 0,
+                  'תמונות נכס': json.dumps([old_photo])}
+        changes = [('publicationCount', '2', '3'), ('date', '2026-12-04', '2026-12-06\n2026-12-07'),
+                   ('approvedCopy', '', 'https://example.org/approval'), ('publicationPlan', '', relation),
+                   ('photos', old_photo, old_photo+'\n'+new_photo)]
+        path = self.root / sync.ASSET_EDIT_FILE
+        publish.atomic_json(path, {'schemaVersion': 1, 'edits': [
+            {'id': str(uuid.uuid4()), 'assetID': identifier, 'operation': field, 'base': base, 'value': value}
+            for field, base, value in changes]})
+
+        def fetch(plan=False):
+            envelope = notion_rows(sync.ASSET_VIEW, [record])
+            envelope['properties'] = sync.ASSET_READ_PROPERTIES
+            return sync.import_assets(self.root, envelope, plan)
+
+        action, = fetch(plan=True)['update']
+        self.assertEqual(action['page_id'], identifier)
+        self.assertEqual(action['expected']['פרסומים'], 2)
+        self.assertEqual(action['expected']['date:תאריך:start'], '2026-12-04')
+        self.assertEqual(action['properties'], {'פרסומים': 3, 'date:תאריך:start': '2026-12-06',
+            'date:תאריך:end': '2026-12-07', 'date:תאריך:is_datetime': 0,
+            'עדכון מלל מאושר': 'https://example.org/approval', 'תוכנית פרסום': [relation],
+            'תמונות נכס': [old_photo, new_photo]})
+        record.update({k: json.dumps(v) if isinstance(v, list) else v for k, v in action['properties'].items()})
+        self.assertEqual(fetch()['pending'], 0)
+        item, = json.loads((self.root / sync.ASSET_CACHE).read_text())['items']
+        self.assertEqual(item['rawFields']['date'], '2026-12-06\n2026-12-07')
+        self.assertEqual(item['rawFields']['photos'], old_photo+'\n'+new_photo)
+
+    def test_create_is_claimed_once_and_requires_exact_new_notion_identity(self):
+        request_id = str(uuid.uuid4())
+        data = {'title': 'Sample, חיפה', 'price': '1.430 מ׳', 'transaction': 'למכירה'}
+        path = self.root / sync.ASSET_EDIT_FILE
+        publish.atomic_json(path, {'schemaVersion': 1, 'edits': [], 'creations': [{'id': request_id, 'fields': data}]})
+        records = []
+
+        def fetch(plan=False):
+            envelope = notion_rows(sync.ASSET_VIEW, records)
+            envelope['properties'] = sync.ASSET_READ_PROPERTIES
+            return sync.import_assets(self.root, envelope, plan)
+
+        self.assertEqual(fetch(plan=True)['create'], [{'request_id': request_id}])
+        claim = sync.asset_creation_receipt(self.root, request_id)
+        self.assertEqual(claim['data_source_id'], sync.ASSET_SOURCE)
+        self.assertEqual(claim['properties'], {'נכס': 'Sample, חיפה', 'מחיר': '1.430 מ׳', 'סוג עסקה': 'למכירה'})
+        with self.assertRaisesRegex(ValueError, 'already started'):
+            sync.asset_creation_receipt(self.root, request_id)
+        self.assertEqual(fetch(plan=True)['create'], [])
+        target = page_url()
+        sync.asset_creation_receipt(self.root, request_id, sync.notion_page_id(target))
+        records.append(dict(claim['properties'], url=page_url(), הערות=''))
+        self.assertEqual(fetch()['pending'], 1)
+        records.append(dict(claim['properties'], url=target, הערות=''))
+        self.assertEqual(fetch()['pending'], 0)
+        self.assertEqual(fetch()['assets'], 2)
+
+    def test_legacy_and_extended_workers_plan_disjoint_asset_writes(self):
+        link = page_url()
+        asset_id = sync.notion_page_id(link)
+        record = {'url': link, 'נכס': 'Sample', 'סטטוס': 'פעיל', 'הערות': '', 'מחיר': '100'}
+        request_id = str(uuid.uuid4())
+        def edit(field, base, value):
+            return {'id': str(uuid.uuid4()), 'assetID': asset_id, 'operation': field, 'base': base, 'value': value}
+        publish.atomic_json(self.root / sync.ASSET_EDIT_FILE, {
+            'schemaVersion': 1, 'edits': [edit('price', '100', '200'), edit('publicationCount', '', '3')],
+            'creations': [{'id': request_id, 'fields': {'title': 'Another asset'}}],
+        })
+        envelope = notion_rows(sync.ASSET_VIEW, [record])
+        envelope['properties'] = sync.ASSET_LEGACY_PROPERTIES
+        legacy = sync.import_assets(self.root, envelope, plan=True, writer='legacy')
+        self.assertEqual([e['properties'] for e in legacy['update']], [{'מחיר': '200'}])
+        self.assertEqual(legacy['create'], [])
+        self.assertEqual(legacy['conflicts'], 0)
+        envelope['properties'] = sync.ASSET_READ_PROPERTIES
+        extended = sync.import_assets(self.root, envelope, plan=True, writer='extended')
+        self.assertEqual([e['properties'] for e in extended['update']], [{'פרסומים': 3}])
+        self.assertEqual(extended['create'], [{'request_id': request_id}])
+        self.assertEqual(extended['conflicts'], 0)
+
     def test_title_price_action_and_status_use_independent_property_guards(self):
         page_id = str(uuid.uuid4())
         row = {'נכס': '<b>Original</b>', 'מחיר': '123', 'הפעולה הבאה': 'Changed remotely',

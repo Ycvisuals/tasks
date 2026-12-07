@@ -15,6 +15,7 @@ struct NotionAssets: Codable {
         let notesSource: String?
         let notes: String?
         let rawFields: [String: String]?
+        let createdDisplay: String?
 
         var archived: Bool { NotionAssets.displayText(status) == "ארכיון" }
         var title: String { displayTitle(name) }
@@ -52,6 +53,8 @@ struct NotionAssets: Codable {
             case .price: NotionAssets.displayText(price)
             case .nextStep: NotionAssets.displayText(nextStep)
             case .notes: notes ?? ""
+            case .publicationCount, .date, .approvedCopy, .approvedPhotos, .publicationLog, .publicationPlan, .photos:
+                rawFields?[field.rawValue] ?? ""
             }
         }
     }
@@ -67,6 +70,66 @@ struct NotionAssets: Codable {
             .replacingOccurrences(of: #"\\?</?(?:b|strong|i|em|u|s|span|small|mark|code)(?:\s+[^<>]*)?\s*/?>"#,
                                   with: "", options: [.regularExpression, .caseInsensitive])
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func titleWithHaifa(_ title: String) -> String {
+        var parts = displayText(title).replacingOccurrences(of: "\\|", with: "|")
+            .components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let first = parts.first, !first.isEmpty else { return "" }
+        if first.range(of: #",\s*חיפה$"#, options: .regularExpression) == nil { parts[0] += ", חיפה" }
+        return parts.joined(separator: " | ")
+    }
+
+    static func displayPrice(_ raw: String) -> String {
+        let english = Locale(identifier: "en_US_POSIX")
+        let formatter = NumberFormatter()
+        formatter.locale = english
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        formatter.groupingSeparator = ","
+        formatter.groupingSize = 3
+        formatter.maximumFractionDigits = 2
+        return displayText(raw).split(whereSeparator: \.isNewline).map { line in
+            let value = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let plain = value.replacingOccurrences(of: #"^₪\s*|\s*₪$"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: ",", with: "")
+            let millions = plain.range(of: #"\s+(?:מ[׳'’]|מיליון)$"#, options: .regularExpression)
+            let digits = millions.map { String(plain[..<$0.lowerBound]) } ?? plain
+            guard digits.range(of: #"^\d+(?:\.\d+)?$"#, options: .regularExpression) != nil,
+                  let number = Decimal(string: digits, locale: english) else { return value }
+            let amount = millions == nil ? number : number * Decimal(1_000_000)
+            return formatter.string(from: NSDecimalNumber(decimal: amount)) ?? value
+        }.joined(separator: " / ")
+    }
+
+    static func assetHeading(title: String, price: String) -> String {
+        let amount = displayPrice(price)
+        return amount.isEmpty ? title : title + " | \u{2066}" + amount + "\u{2069}"
+    }
+
+    static func validReference(_ raw: String, field: NotionAssetEdit.Operation, base: Set<String>) -> Bool {
+        if field == .photos && base.contains(raw) { return true }
+        guard let url = URL(string: raw), let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, !raw.contains("\\"),
+              raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
+        if field == .publicationLog || field == .publicationPlan { return isNotionPage(url) }
+        return url.scheme == "https" || (field != .photos && url.scheme == "http")
+    }
+
+    static func validDateRange(_ value: String) -> Bool {
+        let parts = value.components(separatedBy: "\n")
+        guard (1...2).contains(parts.count), Set(parts.map { $0.contains("T") }).count == 1 else { return false }
+        let full = ISO8601DateFormatter()
+        let day = ISO8601DateFormatter()
+        day.formatOptions = [.withFullDate]
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions.insert(.withFractionalSeconds)
+        return parts.allSatisfy { raw in
+            if raw.contains("T") { return full.date(from: raw) != nil || fractional.date(from: raw) != nil }
+            guard raw.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil,
+                  let date = day.date(from: raw) else { return false }
+            return day.string(from: date) == raw
+        }
     }
 
     var observedDate: Date? {
@@ -102,6 +165,37 @@ struct NotionAssets: Codable {
     }
 }
 
+@MainActor func runNotionAssetTests() throws {
+    func check(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+        if !condition() { throw NSError(domain: "NotionAssetTests", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
+    }
+    try check(NotionAssets.titleWithHaifa("<b>Demo 43</b> | Floor 3") == "Demo 43, חיפה | Floor 3", "append city before title details")
+    try check(NotionAssets.titleWithHaifa("Demo 43, חיפה") == "Demo 43, חיפה", "city is appended once")
+    let formatted = NotionAssets.displayPrice("1.430 מ׳<br />₪4,500")
+    try check(formatted == "1,430,000 / 4,500", "format sale and rent prices, got \(formatted)")
+    try check(NotionAssets.assetHeading(title: "Demo 43, חיפה", price: "") == "Demo 43, חיפה", "omit separator for empty price")
+    try check(NotionAssets.validDateRange("2026-12-06\n2026-12-07") && !NotionAssets.validDateRange("2026-02-30"),
+              "date editor rejects invalid dates")
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let edits = NotionAssetEditStore(directory: root, preview: false, background: false)
+    let id = UUID()
+    let drafts = edits.newDrafts(id: id).map { old in
+        var draft = old
+        if draft.target == .title { draft.text = "Demo 43" }
+        if draft.target == .price { draft.text = "1.430 מ׳" }
+        return draft
+    }
+    edits.saveCreationDraft(id: id, drafts: drafts)
+    let restored = NotionAssetEditStore(directory: root, preview: false, background: false)
+    try check(restored.creationDraftID == id && restored.newDrafts(id: id).first?.text == "Demo 43", "restore new asset draft")
+    try check(restored.create(id: id, drafts: drafts) && restored.create(id: id, drafts: drafts), "queue a new asset")
+    try check(restored.creations.count == 1 && restored.creations.first?.fields["title"] == "Demo 43, חיפה"
+        && restored.creations.first?.fields["price"] == "1.430 מ׳" && restored.creationDraftID == nil, "stable creation request")
+    print("PASS assets: title, price, date validation, draft recovery and idempotent local creation")
+}
+
 private struct AssetRowLocation {
     let assetID: UUID
     let groupID: String
@@ -115,6 +209,7 @@ struct NotionAssetsCard: View {
     @State private var expanded = false
     @State private var showAll = false
     @State private var editing: AssetRowLocation?
+    @State private var creatingID: UUID?
     @State private var dropTarget: String?
     @State private var groupFrames: [String: CGRect] = [:]
     @State private var archiveTarget: NotionAssets.Asset?
@@ -167,7 +262,7 @@ struct NotionAssetsCard: View {
                         let canDrag = editing?.assetID != asset.id && !edits.needsResolution(asset, field: .transaction)
                         NotionAssetRow(asset: asset, edits: edits,
                                        move: canDrag ? { drag(location, to: $0.location, finished: $1) } : nil,
-                                       edit: { editing = location }, archive: {
+                                       edit: { creatingID = nil; editing = location }, archive: {
                                            archiveTarget = asset
                                            confirmArchive = true
                                        }, duplicate: {
@@ -205,6 +300,18 @@ struct NotionAssetsCard: View {
                 .accessibilityLabel("נכסים, \(visibleAssets.count)")
                 .accessibilityValue(expanded ? "פתוח" : "מקופל")
                 .help(snapshot.observedDate.map { "עודכן מ־Notion · \(dateText($0))" } ?? "נכסים מ־Notion")
+                if expanded {
+                    Button {
+                        editing = nil
+                        creatingID = edits.creationDraftID ?? UUID()
+                    } label: {
+                        Image(systemName: "plus").boardFont(11, weight: .medium)
+                            .frame(width: 27, height: 29).contentShape(Rectangle()).foregroundStyle(mint)
+                    }
+                    .buttonStyle(.plain).boardControlFocus()
+                    .help("הוספת נכס").accessibilityLabel("הוספת נכס")
+                    .disabled(creatingID != nil)
+                }
                 Link(destination: snapshot.sourceURL) {
                     Image(systemName: "arrow.up.right.square").boardFont(11, weight: .medium)
                         .frame(width: 27, height: 29).contentShape(Rectangle()).foregroundStyle(mint)
@@ -217,10 +324,27 @@ struct NotionAssetsCard: View {
                 if let error = edits.error {
                     Text(error).boardFont(10).foregroundStyle(.orange)
                 }
+                if edits.writeFailed {
+                    Button("שמירת הנכס ממתינה. נסה שוב") { edits.flush() }
+                        .buttonStyle(.plain).boardFont(10).foregroundStyle(.orange).boardControlFocus()
+                }
                 if edits.conflictCount > 0 {
                     Text("\(edits.conflictCount) שינויי נכסים ממתינים ליישוב מול Notion").boardFont(10).foregroundStyle(.orange)
                 } else if edits.pendingCount > 0 {
                     Text("\(edits.pendingCount) שינויי נכסים ממתינים לסנכרון").boardFont(10).foregroundStyle(.secondary)
+                }
+                if let creatingID {
+                    NotionAssetEditor(creating: creatingID, edits: edits) {
+                        self.creatingID = nil
+                        showAll = true
+                    }.id(creatingID)
+                }
+                ForEach(edits.creations) { request in
+                    let title = request.fields["title"] ?? ""
+                    Text(rtl(NotionAssets.assetHeading(title: title, price: request.fields["price"] ?? "")))
+                        .boardFont(11, weight: .semibold)
+                    Text(request.issue == nil ? "נכס חדש ממתין ל־Notion" : "הוספת הנכס ממתינה לאימות")
+                        .boardFont(9).foregroundStyle(request.issue == nil ? Color.secondary : Color.orange)
                 }
                 if visibleAssets.isEmpty {
                     Text("אין נכסים פעילים").boardFont(10).foregroundStyle(.secondary)
@@ -260,6 +384,7 @@ private struct NotionAssetRow: View {
     let edit: () -> Void
     let archive: () -> Void
     let duplicate: () -> Void
+    @Environment(\.openURL) private var openURL
     @State private var hovering = false
     @FocusState private var toolFocus: Tool?
 
@@ -287,21 +412,31 @@ private struct NotionAssetRow: View {
         let category = edits.value(for: asset, field: .transaction)
         let title = asset.displayTitle(edits.value(for: asset, field: .title), category: category)
         let status = asset.displayStatus(edits.value(for: asset, field: .status), category: category)
-        let details = [status, edits.value(for: asset, field: .price)].filter { !$0.isEmpty }
+        let heading = NotionAssets.assetHeading(title: title, price: edits.value(for: asset, field: .price))
         let step = edits.value(for: asset, field: .nextStep)
         let note = edits.value(for: asset, field: .notes)
         let toolsVisible = hovering || toolFocus != nil
         return HStack(alignment: .top, spacing: 3) {
             VStack(alignment: .leading, spacing: 3) {
-                Link(destination: asset.url) {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text("·").boardFont(16, weight: .bold).accessibilityHidden(true)
-                        Text(rtl(title)).boardFont(11, weight: .semibold).lineLimit(2)
-                    }.foregroundStyle(mint).frame(minHeight: 26, alignment: .leading).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).boardControlFocus().help("פתיחת הנכס ב־Notion")
-                if !details.isEmpty {
-                    Text(rtl(details.joined(separator: " · "))).boardFont(9.5).foregroundStyle(.secondary).lineLimit(2)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("·").boardFont(16, weight: .bold).accessibilityHidden(true)
+                    Text(rtl(heading)).boardFont(11, weight: .semibold).lineLimit(2)
+                }.foregroundStyle(mint).frame(minHeight: 26, alignment: .leading).contentShape(Rectangle())
+                    .gesture(TapGesture(count: 2).exclusively(before: TapGesture())
+                        .onEnded { tap in
+                            switch tap {
+                            case .first: if canEdit { edit() }
+                            case .second: openURL(asset.url)
+                            }
+                        })
+                    .boardControlFocus()
+                    .onKeyPress(.return) { openURL(asset.url); return .handled }
+                    .accessibilityElement(children: .combine).accessibilityAddTraits(.isLink)
+                    .accessibilityAction { openURL(asset.url) }
+                    .accessibilityAction(named: Text("עריכת נכס")) { if canEdit { edit() } }
+                    .help("לחיצה לפתיחה ב־Notion · לחיצה כפולה לעריכה")
+                if !status.isEmpty {
+                    Text(rtl(status)).boardFont(9.5).foregroundStyle(.secondary).lineLimit(2)
                 }
                 if !step.isEmpty {
                     Text(rtl(step)).boardFont(9.5).foregroundStyle(.secondary).lineLimit(2)
@@ -337,7 +472,8 @@ private struct NotionAssetRow: View {
 }
 
 private struct NotionAssetEditor: View {
-    let asset: NotionAssets.Asset
+    let asset: NotionAssets.Asset?
+    let newID: UUID?
     @ObservedObject var edits: NotionAssetEditStore
     let close: () -> Void
     @State private var drafts: [NotionAssetDraft]
@@ -346,12 +482,22 @@ private struct NotionAssetEditor: View {
 
     init(asset: NotionAssets.Asset, edits: NotionAssetEditStore, close: @escaping () -> Void) {
         self.asset = asset
+        newID = nil
         self.edits = edits
         self.close = close
         _drafts = State(initialValue: edits.drafts(for: asset))
     }
 
+    init(creating id: UUID, edits: NotionAssetEditStore, close: @escaping () -> Void) {
+        asset = nil
+        newID = id
+        self.edits = edits
+        self.close = close
+        _drafts = State(initialValue: edits.newDrafts(id: id))
+    }
+
     private func needsResolution(_ draft: NotionAssetDraft) -> Bool {
+        guard let asset else { return false }
         let source = asset.source(for: draft.target)
         if let resolved = resolvedBases[draft.target], resolved == source { return false }
         return edits.needsResolution(asset, field: draft.target) || (draft.changed && draft.base != source)
@@ -372,13 +518,14 @@ private struct NotionAssetEditor: View {
                     .frame(minHeight: 30).accessibilityLabel(field.label)
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
             } else {
-                TextField(field.label, text: binding.text, axis: .vertical)
+                let placeholder = field == .date ? "YYYY-MM-DD" : field.isReferenceList ? "קישור אחד בכל שורה" : field.label
+                TextField(placeholder, text: binding.text, axis: .vertical)
                     .font(.system(size: 12)).lineLimit(1...3).textFieldStyle(.roundedBorder)
                     .multilineTextAlignment(.trailing).environment(\.layoutDirection, .leftToRight)
                     .focused($focus, equals: field)
                     .accessibilityLabel(field.label)
             }
-            if needsResolution(draft), let source = asset.source(for: field) {
+            if needsResolution(draft), let asset, let source = asset.source(for: field) {
                 Text("השדה השתנה ב־Notion").boardFont(10).foregroundStyle(.orange)
                 Text(rtl(asset.text(for: field))).boardFont(10).lineLimit(3).textSelection(.enabled)
                     .accessibilityLabel("הערך ב־Notion")
@@ -392,20 +539,31 @@ private struct NotionAssetEditor: View {
                     Button("הגרסה שלי") { resolvedBases[field] = source }
                 }.controlSize(.small)
             }
-        }.onChange(of: draft.text) { _, _ in edits.saveDraft(binding.wrappedValue) }
+        }.onChange(of: draft.text) { _, _ in
+            if let newID { edits.saveCreationDraft(id: newID, drafts: drafts) }
+            else { edits.saveDraft(binding.wrappedValue) }
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text(rtl(asset.displayTitle(edits.value(for: asset, field: .title)))).boardFont(11, weight: .semibold)
-                .foregroundStyle(mint).lineLimit(2)
+            let heading = asset.map { $0.displayTitle(edits.value(for: $0, field: .title)) } ?? "נכס חדש"
+            Text(rtl(heading)).boardFont(11, weight: .semibold).foregroundStyle(mint).lineLimit(2)
             ForEach($drafts, id: \.target) { draft in editor(for: draft) }
+            if let computed = asset?.createdDisplay {
+                Text("נוסף בתאריך · \(computed)").boardFont(10).foregroundStyle(.secondary)
+            }
             if let error = edits.error { Text(error).boardFont(10).foregroundStyle(.orange) }
             HStack {
-                Button("ביטול") { if edits.discardDrafts(for: asset) { close() } }.keyboardShortcut(.cancelAction)
+                Button("ביטול") {
+                    if let asset, edits.discardDrafts(for: asset) { close() }
+                    if let newID, edits.discardCreationDraft(id: newID) { close() }
+                }.keyboardShortcut(.cancelAction)
                 Spacer(minLength: 0)
                 Button("שמירה") {
-                    if edits.saveEdits(drafts, resolvedBases: resolvedBases) { close() }
+                    if let newID {
+                        if edits.create(id: newID, drafts: drafts) { close() }
+                    } else if edits.saveEdits(drafts, resolvedBases: resolvedBases) { close() }
                 }
                 .buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command)
                 .disabled((!drafts.contains(where: \.changed) && resolvedBases.isEmpty) || drafts.contains { $0.changed && needsResolution($0) })

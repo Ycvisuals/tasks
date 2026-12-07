@@ -42,6 +42,7 @@ struct BoardLayout: Codable, Equatable {
     var openTaskListIDs: [String]? = nil
     var collapsedPaneIDs: Set<String>? = nil
     var normalWindowConfigured: Bool? = nil
+    var sharedTaskPreferences: SharedTaskPreferenceState? = nil
     var edgeDockEnabled:Bool? = nil
     var automaticTiling:Bool? = nil
     var edgeDockWidth:Double? = nil
@@ -139,39 +140,135 @@ struct BoardLayout: Codable, Equatable {
 }
 @MainActor final class LayoutStore: ObservableObject {
     @Published var model: BoardLayout
+    @Published private(set) var sharedPreferenceNotice: String?
+    private var preferenceConfig: SharedTaskPreferenceConfig?
     let url: URL
     weak var undo: BoardUndo?
-    init(url: URL = root.appendingPathComponent("layout.json")) {
+    @Published private(set) var writeFailed = false
+    private let writer: SnapshotWriter<BoardLayout>
+    var hasUnwrittenLayout: Bool { writer.hasWork }
+
+    init(url: URL = root.appendingPathComponent("layout.json"), background: Bool = true) {
         self.url = url
-        if let data = try? Data(contentsOf:url), let value = try? JSONDecoder().decode(BoardLayout.self,from:data), value.schemaVersion == 1 { model = value }
-        else { model = BoardLayout() }
+        writer = SnapshotWriter(label: "batsad.layout", background: background) { next in
+            try JSONEncoder().encode(next).write(to: url, options: .atomic)
+        }
+        if let data = try? Data(contentsOf: url), let value = try? JSONDecoder().decode(BoardLayout.self, from: data), value.schemaVersion == 1 {
+            model = value
+        } else { model = BoardLayout() }
     }
+
     @discardableResult func update(undoName: String? = nil, _ change: (inout BoardLayout) -> Void) -> Bool {
         let before = model
         var next = before
         change(&next)
+        if var shared = next.sharedTaskPreferences, shared.config == preferenceConfig {
+            shared.recordChanges(from: before, to: next)
+            next.sharedTaskPreferences = shared
+        }
         guard next != before else { return true }
-        do {
-            try JSONEncoder().encode(next).write(to: url, options: .atomic)
-        } catch { return false }
-        model = next
+        guard persist(next) else { return false }
         if let undoName {
-            undo?.register(undoName) { [weak self] in
-                guard let self else { return false }
-                let changedOrder = before.presentationOrder != next.presentationOrder
-                let changedPins = before.taskPins != next.taskPins
-                let changedGroups = before.groups != next.groups
-                guard !changedOrder || self.model.presentationOrder == next.presentationOrder,
-                      !changedPins || self.model.taskPins == next.taskPins,
-                      !changedGroups || self.model.groups == next.groups else { return false }
-                return self.update {
-                    if changedOrder { $0.presentationOrder = before.presentationOrder }
-                    if changedPins { $0.taskPins = before.taskPins }
-                    if changedGroups { $0.groups = before.groups }
-                }
-            }
+            let after = next
+            undo?.register(undoName, redo: { [weak self] in
+                self?.restore(from: before, to: after) ?? false
+            }) { [weak self] in self?.restore(from: after, to: before) ?? false }
         }
         return true
+    }
+
+    private func restore(from previous: BoardLayout, to replacement: BoardLayout) -> Bool {
+        let orderChanged = previous.presentationOrder != replacement.presentationOrder
+        let pinsChanged = previous.taskPins != replacement.taskPins
+        let groupsChanged = previous.groups != replacement.groups
+        guard !orderChanged || model.presentationOrder == previous.presentationOrder,
+              !pinsChanged || model.taskPins == previous.taskPins,
+              !groupsChanged || model.groups == previous.groups else { return false }
+        return update {
+            if orderChanged { $0.presentationOrder = replacement.presentationOrder }
+            if pinsChanged { $0.taskPins = replacement.taskPins }
+            if groupsChanged { $0.groups = replacement.groups }
+        }
+    }
+
+    private func persist(_ next: BoardLayout) -> Bool {
+        guard next != model else { return true }
+        guard writer.submit(next, completion: { [weak self] saved in
+            if self?.writeFailed == saved { self?.writeFailed = !saved }
+        }) else { return false }
+        model = next
+        return true
+    }
+
+    func retry() { writer.retry() }
+
+    var hasSharedPreferenceConflicts: Bool {
+        preferenceConfig != nil && model.sharedTaskPreferences?.conflicts.isEmpty == false
+    }
+
+    func refreshSharedPreferences(snapshot: Snapshot?, editing: Bool, boardHasFocus: Bool = false) {
+        guard !editing, !boardHasFocus else { return }
+        let directory = url.deletingLastPathComponent()
+        let configURL = directory.appendingPathComponent("task-preferences-config.json")
+        let inboxURL = directory.appendingPathComponent("task-preferences-inbox.json")
+        guard FileManager.default.fileExists(atPath: configURL.path) else {
+            preferenceConfig = nil
+            showPreferenceNotice(nil)
+            return
+        }
+        guard let bytes = try? Data(contentsOf: configURL),
+              let config = try? JSONDecoder().decode(SharedTaskPreferenceConfig.self, from: bytes),
+              config.valid, model.sharedTaskPreferences?.config == config || model.sharedTaskPreferences == nil else {
+            preferenceConfig = nil
+            showPreferenceNotice("הגדרת ההעדפות המשותפות דורשת בדיקה.")
+            return
+        }
+        guard let snapshot, snapshot.taskPage?.pageID == config.pageID,
+              snapshot.taskPage?.blockID == config.blockID, let lists = snapshot.taskLists else {
+            preferenceConfig = nil
+            showPreferenceNotice("ההעדפות המשותפות ממתינות למיפוי המשימות.")
+            return
+        }
+        preferenceConfig = config
+        guard FileManager.default.fileExists(atPath: inboxURL.path) else {
+            showPreferenceNotice("ממתין לקריאת ההעדפות מ־Notion.")
+            return
+        }
+        guard let payload = try? Data(contentsOf: inboxURL),
+              let receipt = try? JSONDecoder().decode(SharedTaskPreferenceReceipt.self, from: payload),
+              receipt.valid, receipt.config == config,
+              receipt.proof.starts(with: model.sharedTaskPreferences?.proof ?? []),
+              model.sharedTaskPreferences.map({ $0.proof != receipt.proof || $0.heads == receipt.heads }) ?? true else {
+            showPreferenceNotice("קריאת ההעדפות מ־Notion דורשת בדיקה.")
+            return
+        }
+        var next = model
+        let resolved = next.receiveSharedPreferences(receipt, lists: lists)
+        guard persist(next) else {
+            showPreferenceNotice("שמירת ההעדפות במק נכשלה.")
+            return
+        }
+        if hasSharedPreferenceConflicts {
+            showPreferenceNotice("יש שינויים מתנגשים בהעדפות התצוגה.")
+        } else if !resolved {
+            showPreferenceNotice("חלק מההעדפות ממתינות לזהויות המשימות.")
+        } else {
+            showPreferenceNotice(nil)
+        }
+    }
+
+    func chooseSharedPreferences(keepLocal: Bool, snapshot: Snapshot?, editing: Bool) {
+        guard !editing, let config = preferenceConfig, hasSharedPreferenceConflicts,
+              let snapshot, snapshot.taskPage?.pageID == config.pageID,
+              snapshot.taskPage?.blockID == config.blockID, let lists = snapshot.taskLists else { return }
+        var next = model
+        next.resolveSharedPreferences(keepLocal: keepLocal, lists: lists)
+        if persist(next) { refreshSharedPreferences(snapshot: snapshot, editing: false) }
+        else { showPreferenceNotice("שמירת ההעדפות במק נכשלה.") }
+    }
+
+    private func showPreferenceNotice(_ notice: String?) {
+        if sharedPreferenceNotice != notice { sharedPreferenceNotice = notice }
     }
     func toggleTaskPin(_ pin: TaskPin) {
         update(undoName: "נעיצה") { $0.togglePinned(pin) }

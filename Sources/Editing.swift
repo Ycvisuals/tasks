@@ -13,7 +13,7 @@ struct WorkStage: Codable, Identifiable {
     let title: String
     let complete: Bool
 }
-struct LocalEdit: Codable, Identifiable {
+struct LocalEdit: Codable, Identifiable, Equatable {
     let id: String
     var sequence: Int
     let columnID: String
@@ -36,7 +36,7 @@ struct LocalEdit: Codable, Identifiable {
     var afterID: String? = nil
     var move: PageTaskMove? = nil
 }
-struct EditOutbox: Codable {
+struct EditOutbox: Codable, Equatable {
     var schemaVersion = 1
     var revision = 0
     var edits: [LocalEdit] = []
@@ -66,86 +66,229 @@ func editDecoder() -> JSONDecoder { let d=JSONDecoder(); d.dateDecodingStrategy 
 func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.prettyPrinted,.sortedKeys]; return e }
 
 @MainActor final class BoardUndo: ObservableObject {
+    private struct Action {
+        let name: String
+        let undo: () -> Bool
+        let redo: () -> Bool
+    }
     @Published private(set) var failure: String?
-    private var actions: [(name: String, run: () -> Bool)] = []
+    private var actions: [Action] = []
+    private var undone: [Action] = []
     var actionName: String? { actions.last?.name }
+    var redoName: String? { undone.last?.name }
 
-    func register(_ name: String, action: @escaping () -> Bool) {
-        actions.append((name, action))
+    func register(_ name: String, redo: @escaping () -> Bool, action: @escaping () -> Bool) {
+        actions.append(Action(name: name, undo: action, redo: redo))
         if actions.count > 64 { actions.removeFirst() }
+        undone.removeAll()
         failure = nil
     }
 
-    func perform() {
-        guard let action = actions.popLast() else { return }
-        failure = action.run() ? nil : "לא ניתן לבטל את הפעולה ״\(action.name)״ במצב הנוכחי"
+    func perform(redo: Bool = false) {
+        guard let entry = redo ? undone.last : actions.last else { return }
+        guard (redo ? entry.redo : entry.undo)() else {
+            failure = redo ? "לא ניתן לבצע שוב ״\(entry.name)״ במצב הנוכחי" : "לא ניתן לבטל ״\(entry.name)״ במצב הנוכחי"
+            return
+        }
+        if redo {
+            undone.removeLast()
+            actions.append(entry)
+        } else {
+            actions.removeLast()
+            undone.append(entry)
+        }
+        failure = nil
     }
 }
 
 @MainActor final class LocalEditStore: ObservableObject {
-    @Published var outbox = EditOutbox()
-    @Published var acknowledgements = EditAcknowledgements()
-    @Published private var dismissedNotices = DismissedNotices()
+    @Published private(set) var outbox = EditOutbox() { didSet { projection = nil } }
+    @Published var acknowledgements = EditAcknowledgements() { didSet { projection = nil } }
+    @Published private var dismissedNotices = DismissedNotices() { didSet { projection = nil } }
     @Published var error: String?
+    @Published private(set) var writeFailed = false
     let outboxURL: URL
     let acknowledgementURL: URL
     weak var undo: BoardUndo?
+    var currentSnapshot: (() -> Snapshot?)?
+    private let background: Bool
+    private let io = DispatchQueue(label: "batsad.edits", qos: .userInitiated)
     private var timer: Timer?
-    private var lastOutboxData:Data?
-    private var lastAckData:Data?
-    private var lastDismissedData:Data?
-    var dismissedURL:URL { acknowledgementURL.deletingLastPathComponent().appendingPathComponent(acknowledgementURL.lastPathComponent.hasPrefix("qa-") ? "qa-dismissed-notices.json":"dismissed-notices.json") }
-    init(outboxURL:URL,acknowledgementURL:URL) {
-        self.outboxURL=outboxURL; self.acknowledgementURL=acknowledgementURL
-        reload()
-        timer=Timer.scheduledTimer(withTimeInterval:2,repeats:true) { [weak self] _ in MainActor.assumeIsolated { self?.reload() } }
-    }
-    func reload() {
-        if let d=try? Data(contentsOf:outboxURL),d != lastOutboxData,let v=try? editDecoder().decode(EditOutbox.self,from:d),[1,2].contains(v.schemaVersion) { outbox=v;lastOutboxData=d }
-        if let d=try? Data(contentsOf:acknowledgementURL),d != lastAckData,let v=try? editDecoder().decode(EditAcknowledgements.self,from:d),v.schemaVersion==1 { acknowledgements=v;lastAckData=d }
-        if let d=try? Data(contentsOf:dismissedURL),d != lastDismissedData,
-           let value=try? editDecoder().decode(DismissedNotices.self,from:d),value.schemaVersion==1 {
-            dismissedNotices=value; lastDismissedData=d
+    private var diskOutbox = EditOutbox()
+    private var queued: [LocalEdit] = []
+    private var completions: [String: [() -> Void]] = [:]
+    private var writing = false
+    private var reading = false
+    private var lastOutboxData: Data?
+    private var lastAckData: Data?
+    private var lastDismissedData: Data?
+    private var projection: (revision: Int, source: [PageTaskList], results: [PageTaskList])?
+    var hasUnwrittenEdits: Bool { !queued.isEmpty }
+    var dismissedURL: URL { acknowledgementURL.deletingLastPathComponent().appendingPathComponent(acknowledgementURL.lastPathComponent.hasPrefix("qa-") ? "qa-dismissed-notices.json" : "dismissed-notices.json") }
+
+    init(outboxURL: URL, acknowledgementURL: URL, background: Bool = true) {
+        self.outboxURL = outboxURL
+        self.acknowledgementURL = acknowledgementURL
+        self.background = background
+        reload(immediate: true)
+        if background {
+            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reload()
+                    self?.flush()
+                }
+            }
         }
     }
-    @discardableResult func save(columnID:String,row:TaskLine,text:String,isNew:Bool,baseRevision:Int,editID:String = UUID().uuidString) -> Bool {
-        let cleaned=text.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !cleaned.isEmpty,cleaned.count<=2000,isNew ? columnID == "tasks" : true else { error="יש להזין טקסט קצר וברור."; return false }
-        if !isNew && cleaned == row.text { return true }
-        let lockURL=outboxURL.appendingPathExtension("lock")
-        let fd=open(lockURL.path,O_CREAT|O_RDWR,S_IRUSR|S_IWUSR)
-        guard fd>=0 else { error="לא ניתן לשמור כרגע. השינוי עדיין לא נשלח."; return false }
-        defer { flock(fd,LOCK_UN); close(fd) }
-        guard flock(fd,LOCK_EX)==0 else { error="לא ניתן לנעול את קובץ העריכות."; return false }
-        do {
-            var latest=EditOutbox()
-            if FileManager.default.fileExists(atPath:outboxURL.path) { latest=try editDecoder().decode(EditOutbox.self,from:Data(contentsOf:outboxURL)) }
-            guard [1,2].contains(latest.schemaVersion) else { throw NSError(domain:"Edits",code:1) }
-            if latest.edits.contains(where: { $0.id == editID }) { return true }
+
+    private struct Readback {
+        var outbox: (Data, EditOutbox)?
+        var acknowledgements: (Data, EditAcknowledgements)?
+        var dismissed: (Data, DismissedNotices)?
+    }
+
+    func reload(immediate: Bool = false) {
+        guard !reading else { return }
+        let files = (outboxURL, acknowledgementURL, dismissedURL)
+        let previous = (lastOutboxData, lastAckData, lastDismissedData)
+        let read = {
+            var result = Readback()
+            if let bytes = try? Data(contentsOf: files.0), bytes != previous.0,
+               let value = try? editDecoder().decode(EditOutbox.self, from: bytes), [1, 2].contains(value.schemaVersion) {
+                result.outbox = (bytes, value)
+            }
+            if let bytes = try? Data(contentsOf: files.1), bytes != previous.1,
+               let value = try? editDecoder().decode(EditAcknowledgements.self, from: bytes), value.schemaVersion == 1 {
+                result.acknowledgements = (bytes, value)
+            }
+            if let bytes = try? Data(contentsOf: files.2), bytes != previous.2,
+               let value = try? editDecoder().decode(DismissedNotices.self, from: bytes), value.schemaVersion == 1 {
+                result.dismissed = (bytes, value)
+            }
+            return result
+        }
+        if immediate || !background {
+            receive(read())
+        } else {
+            reading = true
+            io.async { [weak self] in
+                let result = read()
+                DispatchQueue.main.async { self?.receive(result) }
+            }
+        }
+    }
+
+    private func receive(_ result: Readback) {
+        reading = false
+        if let (bytes, value) = result.outbox, bytes != lastOutboxData, value.revision >= diskOutbox.revision {
+            diskOutbox = value
+            lastOutboxData = bytes
+            publishOutbox()
+        }
+        if let (bytes, value) = result.acknowledgements, bytes != lastAckData {
+            lastAckData = bytes
+            acknowledgements = value
+        }
+        if let (bytes, value) = result.dismissed, bytes != lastDismissedData {
+            lastDismissedData = bytes
+            dismissedNotices = value
+        }
+    }
+
+    private func publishOutbox() {
+        var projected = diskOutbox
+        let durable = Set(projected.edits.map(\.id))
+        for var edit in queued where !durable.contains(edit.id) {
+            projected.schemaVersion = 2
+            projected.revision += 1
+            edit.sequence = projected.revision
+            projected.edits.append(edit)
+        }
+        if projected != outbox { outbox = projected }
+    }
+
+    private nonisolated static func write(_ batch: [LocalEdit], to url: URL) throws -> (Data, EditOutbox) {
+        let fd = open(url.appendingPathExtension("lock").path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { flock(fd, LOCK_UN); close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        var latest = EditOutbox()
+        if FileManager.default.fileExists(atPath: url.path) {
+            latest = try editDecoder().decode(EditOutbox.self, from: Data(contentsOf: url))
+        }
+        guard [1, 2].contains(latest.schemaVersion) else { throw CocoaError(.fileReadCorruptFile) }
+        var ids = Set(latest.edits.map(\.id))
+        for var edit in batch where ids.insert(edit.id).inserted {
+            latest.schemaVersion = 2
             latest.revision += 1
-            latest.edits.append(LocalEdit(id:editID,sequence:latest.revision,columnID:columnID,rowID:row.id,operation:isNew ? "add":"replace",section:row.section,baseText:isNew ? nil:row.text,text:cleaned,createdAt:Date(),baseSnapshotRevision:baseRevision))
-            try editEncoder().encode(latest).write(to:outboxURL,options:.atomic)
-            outbox=latest; error=nil; return true
-        } catch { self.error="לא ניתן לשמור כרגע. השינוי עדיין לא נשלח."; return false }
+            edit.sequence = latest.revision
+            latest.edits.append(edit)
+        }
+        let bytes = try editEncoder().encode(latest)
+        try bytes.write(to: url, options: .atomic)
+        return (bytes, latest)
     }
-    @discardableResult func append(_ edit:LocalEdit) -> Bool {
-        let fd=open(outboxURL.appendingPathExtension("lock").path,O_CREAT|O_RDWR,S_IRUSR|S_IWUSR)
-        guard fd>=0 else { error="לא ניתן לשמור את העריכה.";return false }
-        defer { flock(fd,LOCK_UN);close(fd) }
-        guard flock(fd,LOCK_EX)==0 else { return false }
-        do {
-            var latest=EditOutbox()
-            if FileManager.default.fileExists(atPath:outboxURL.path) { latest=try editDecoder().decode(EditOutbox.self,from:Data(contentsOf:outboxURL)) }
-            guard [1,2].contains(latest.schemaVersion) else { throw NSError(domain:"Edits",code:2) }
-            if latest.edits.contains(where: { $0.id == edit.id }) { return true }
-            latest.schemaVersion=2; latest.revision += 1
-            var queued=edit
-            queued.sequence=latest.revision
-            latest.edits.append(queued)
-            try editEncoder().encode(latest).write(to:outboxURL,options:.atomic)
-            outbox=latest;error=nil;return true
-        } catch { self.error="השמירה לא הצליחה. העריכה לא נשלחה.";return false }
+
+    func whenPersisted(_ id: String, then action: @escaping () -> Void) {
+        if queued.contains(where: { $0.id == id }) { completions[id, default: []].append(action) }
+        else { action() }
     }
+
+    func flush() {
+        guard !writing, !queued.isEmpty else { return }
+        writing = true
+        let batch = queued
+        let url = outboxURL
+        if !background {
+            finishWrite(Result { try Self.write(batch, to: url) }, batch: batch)
+            return
+        }
+        io.async { [weak self] in
+            let result = Result { try LocalEditStore.write(batch, to: url) }
+            DispatchQueue.main.async { self?.finishWrite(result, batch: batch) }
+        }
+    }
+
+    private func finishWrite(_ result: Result<(Data, EditOutbox), Error>, batch: [LocalEdit]) {
+        writing = false
+        switch result {
+        case .success(let (bytes, value)):
+            let saved = Set(batch.map(\.id))
+            queued.removeAll { saved.contains($0.id) }
+            diskOutbox = value
+            lastOutboxData = bytes
+            publishOutbox()
+            writeFailed = false
+            for edit in batch {
+                completions.removeValue(forKey: edit.id)?.forEach { $0() }
+            }
+            flush()
+        case .failure:
+            writeFailed = true
+        }
+    }
+
+    @discardableResult func save(columnID: String, row: TaskLine, text: String, isNew: Bool, baseRevision: Int, editID: String = UUID().uuidString) -> Bool {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.count <= 2000, !isNew || columnID == "tasks" else {
+            error = "יש להזין טקסט קצר וברור."
+            return false
+        }
+        if !isNew && cleaned == row.text { return true }
+        return append(LocalEdit(id: editID, sequence: 0, columnID: columnID, rowID: row.id,
+            operation: isNew ? "add" : "replace", section: row.section, baseText: isNew ? nil : row.text,
+            text: cleaned, createdAt: Date(), baseSnapshotRevision: baseRevision))
+    }
+
+    @discardableResult func append(_ edit: LocalEdit) -> Bool {
+        if outbox.edits.contains(where: { $0.id == edit.id }) { return true }
+        queued.append(edit)
+        error = nil
+        publishOutbox()
+        flush()
+        return background || !writeFailed
+    }
+
     func pending(target:String,revision:Int) -> [LocalEdit] {
         let acks=Dictionary(acknowledgements.acknowledgements.map { ($0.editID,$0) },uniquingKeysWith:{ _,n in n })
         let selected=outbox.edits.filter { $0.target==target }
@@ -162,6 +305,7 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
     func isConflict(_ id:String)->Bool { acknowledgements.acknowledgements.last(where: { $0.editID==id })?.status=="conflict" }
     func columnTitle(_ column:WorkColumn,revision:Int)->String { pending(target:"columnTitle",revision:revision).last(where:{ $0.columnID==column.id })?.text ?? column.title }
     func lists(_ source:[PageTaskList],revision:Int)->[PageTaskList] {
+        if let projection, projection.revision == revision, projection.source == source { return projection.results }
         var lists=source
         let listEdits=pending(target:"pageList",revision:revision)
         let taskEdits=pending(target:"pageTask",revision:revision)
@@ -216,6 +360,7 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             lists[i].items[j].pending=true
             lists[i].items[j].conflict=lists[i].items[j].conflict || isConflict(e.id)
         }
+        projection = (revision, source, lists)
         return lists
     }
     func saveDraft(_ draft:EditDraft,columnID:String,text:String,editID:String = UUID().uuidString)->Bool {
@@ -233,7 +378,51 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             guard isTask,draft.isNew,draft.parentID != draft.row.id,draft.afterID != draft.row.id else { return false }
         }
         if !draft.isNew && draft.baseText == nil && cleaned==draft.row.text { return true }
-        return append(LocalEdit(id:editID,sequence:0,columnID:columnID,rowID:draft.row.id,operation:draft.isNew ? "add":isTask ? "replace":"rename",section:"current",baseText:draft.isNew ? nil:draft.baseText ?? draft.row.text,text:cleaned,createdAt:Date(),baseSnapshotRevision:draft.revision,target:target,listID:draft.listID,basePageHash:draft.pageHash,parentID:draft.parentID,afterID:draft.afterID))
+        let edit = LocalEdit(id: editID, sequence: 0, columnID: columnID, rowID: draft.row.id,
+            operation: draft.isNew ? "add" : isTask ? "replace" : "rename", section: "current",
+            baseText: draft.isNew ? nil : draft.baseText ?? draft.row.text, text: cleaned, createdAt: Date(),
+            baseSnapshotRevision: draft.revision, target: target, listID: draft.listID, basePageHash: draft.pageHash,
+            parentID: draft.parentID, afterID: draft.afterID)
+        guard append(edit) else { return false }
+        if isTask, let listID = draft.listID {
+            if draft.isNew {
+                registerCreation(listID: listID, id: draft.row.id, text: cleaned)
+            } else {
+                let before = draft.row.text
+                undo?.register("עריכת משימה", redo: { [weak self] in
+                    self?.replaceTask(listID: listID, id: draft.row.id, from: before, to: cleaned) ?? false
+                }) { [weak self] in self?.replaceTask(listID: listID, id: draft.row.id, from: cleaned, to: before) ?? false }
+            }
+        }
+        return true
+    }
+
+    private func replaceTask(listID: String, id: String, from expected: String, to text: String) -> Bool {
+        guard let snapshot = currentSnapshot?(), let hash = snapshot.taskPage?.hash,
+              let task = liveTask(id, in: listID, snapshot: snapshot), task.text == expected else { return false }
+        return append(LocalEdit(id: UUID().uuidString, sequence: 0, columnID: "tasks", rowID: id, operation: "replace",
+            section: "current", baseText: expected, text: text, createdAt: Date(), baseSnapshotRevision: snapshot.revision,
+            target: "pageTask", listID: listID, basePageHash: hash))
+    }
+
+    private func liveTask(_ id: String, in listID: String, snapshot: Snapshot) -> PageTask? {
+        lists(snapshot.taskLists ?? [], revision: snapshot.revision).first(where: { $0.id == listID })?
+            .items.first { $0.id == id && !$0.missingSource && !$0.conflict }
+    }
+
+    private func registerCreation(listID: String, id: String, text: String) {
+        var deletion: Deletion?
+        undo?.register("הוספת משימה", redo: { [weak self] in
+            guard let self, let deletion else { return false }
+            return self.restore(deletion)
+        }) { [weak self] in
+            guard let self, let snapshot = self.currentSnapshot?(),
+                  let task = self.liveTask(id, in: listID, snapshot: snapshot), task.text == text,
+                  !task.completed else { return false }
+            guard let next = self.enqueueDeletion(task, listID: listID, snapshot: snapshot) else { return false }
+            deletion = next
+            return true
+        }
     }
     private static func cleanTaskText(_ text:String)->String {
         text.replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
@@ -248,59 +437,118 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
         return append(LocalEdit(id:editID,sequence:0,columnID:"tasks",rowID:task.id,operation:"makeCheckable",
             section:"current",baseText:task.text,text:clean,createdAt:Date(),baseSnapshotRevision:revision,target:"pageTask",listID:listID,basePageHash:pageHash))
     }
-    func moveTask(_ id:String,from sourceID:String,to destinationID:String,under parentID:String?=nil,snapshot:Snapshot,
-                  currentSnapshot:@escaping ()->Snapshot?) -> Bool {
-        let displayed=lists(snapshot.taskLists ?? [],revision:snapshot.revision)
-        guard let source=displayed.first(where:{$0.id==sourceID}),
-              let task=source.items.first(where:{$0.id==id}),
-              let destination=displayed.first(where:{$0.id==destinationID}) else { return false }
-        let siblings=source.items.filter { $0.parentID==task.parentID && !$0.missingSource }
-        let originalNext=siblings.drop(while:{$0.id != id}).dropFirst().first?.id
-        let firstRoot=destination.items.first(where:{$0.parentID==nil && !$0.missingSource})?.id
-        guard enqueueMove(task,from:sourceID,to:destinationID,parentID:parentID,beforeID:parentID==nil ? firstRoot:nil,
-                          snapshot:snapshot,displayed:displayed) else { return false }
-        undo?.register(sourceID==destinationID ? "הזחת משימה":"העברת משימה") { [weak self] in
-            guard let self,let current=currentSnapshot() else { return false }
-            let lists=self.lists(current.taskLists ?? [],revision:current.revision)
-            guard let currentTask=lists.first(where:{$0.id==destinationID})?.items.first(where:{$0.id==id}),
-                  currentTask.parentID==parentID else { return false }
-            return self.enqueueMove(currentTask,from:destinationID,to:sourceID,parentID:task.parentID,
-                                    beforeID:originalNext,snapshot:current,displayed:lists)
+    func moveTask(_ id: String, from sourceID: String, to destinationID: String, under parentID: String? = nil,
+                  placement: TaskPlacement? = nil, snapshot: Snapshot, currentSnapshot: @escaping () -> Snapshot?) -> Bool {
+        let displayed = lists(snapshot.taskLists ?? [], revision: snapshot.revision)
+        guard let source = displayed.first(where: { $0.id == sourceID }),
+              let task = source.items.first(where: { $0.id == id }),
+              let destination = displayed.first(where: { $0.id == destinationID }) else { return false }
+        let siblings = source.items.filter { $0.parentID == task.parentID && !$0.missingSource }
+        let original = TaskPlacement(parentID: task.parentID, beforeID: siblings.drop(while: { $0.id != id }).dropFirst().first?.id)
+        let firstRoot = destination.items.first { $0.parentID == nil && !$0.missingSource }?.id
+        let final = placement ?? TaskPlacement(parentID: parentID, beforeID: parentID == nil ? firstRoot : nil)
+        let branch = Set(PageTaskTree(source.items).branch(id, in: source.items).map(\.id))
+        guard enqueueMove(task, from: sourceID, to: destinationID, placement: final, branch: branch,
+                          snapshot: snapshot, displayed: displayed) else { return false }
+
+        func replay(_ store: LocalEditStore, from origin: String, to goal: String, expectedParent: String?, placement: TaskPlacement) -> Bool {
+            guard let current = currentSnapshot(), let currentTask = store.liveTask(id, in: origin, snapshot: current),
+                  currentTask.parentID == expectedParent else { return false }
+            return store.enqueueMove(currentTask, from: origin, to: goal, placement: placement, branch: branch,
+                                     snapshot: current, displayed: store.lists(current.taskLists ?? [], revision: current.revision))
+        }
+        undo?.register(sourceID == destinationID ? "הזחת משימה" : "העברת משימה", redo: { [weak self] in
+            guard let self else { return false }
+            return replay(self, from: sourceID, to: destinationID, expectedParent: original.parentID, placement: final)
+        }) { [weak self] in
+            guard let self else { return false }
+            return replay(self, from: destinationID, to: sourceID, expectedParent: final.parentID, placement: original)
         }
         return true
     }
-    private func enqueueMove(_ task:PageTask,from sourceID:String,to destinationID:String,
-                             parentID:String?,beforeID:String?,snapshot:Snapshot,displayed:[PageTaskList]) -> Bool {
-        guard let hash=snapshot.taskPage?.hash,
-              snapshot.taskLists?.contains(where:{$0.id==destinationID})==true,
-              let index=displayed.firstIndex(where:{$0.id==sourceID}),
-              task.checkable != false,!task.missingSource,!task.conflict else { return false }
-        let rows=displayed[index].items
-        let branch=PageTaskTree(rows).branch(task.id,in:rows)
-        let move=PageTaskMove(destinationListID:destinationID,sourceParentID:task.parentID,
-                              parentID:parentID,beforeID:beforeID,branchIDs:branch.map(\.id))
-        var preview=displayed
-        guard move.apply(rowID:task.id,sourceIndex:index,to:&preview) else { return false }
-        return append(LocalEdit(id:UUID().uuidString,sequence:0,columnID:"tasks",rowID:task.id,
-            operation:"move",section:"current",baseText:task.text,text:task.text,createdAt:Date(),
-            baseSnapshotRevision:snapshot.revision,target:"pageTask",listID:sourceID,basePageHash:hash,move:move))
+
+    private func enqueueMove(_ task: PageTask, from sourceID: String, to destinationID: String, placement: TaskPlacement,
+                             branch expectedIDs: Set<String>, snapshot: Snapshot, displayed: [PageTaskList]) -> Bool {
+        guard let hash = snapshot.taskPage?.hash, snapshot.taskLists?.contains(where: { $0.id == destinationID }) == true,
+              let index = displayed.firstIndex(where: { $0.id == sourceID }),
+              task.checkable != false, !task.missingSource, !task.conflict else { return false }
+        let rows = displayed[index].items
+        let branch = PageTaskTree(rows).branch(task.id, in: rows).map(\.id)
+        guard Set(branch) == expectedIDs else { return false }
+        let move = PageTaskMove(destinationListID: destinationID, sourceParentID: task.parentID,
+                                parentID: placement.parentID, beforeID: placement.beforeID, branchIDs: branch)
+        var preview = displayed
+        guard move.apply(rowID: task.id, sourceIndex: index, to: &preview) else { return false }
+        return append(LocalEdit(id: UUID().uuidString, sequence: 0, columnID: "tasks", rowID: task.id,
+            operation: "move", section: "current", baseText: task.text, text: task.text, createdAt: Date(),
+            baseSnapshotRevision: snapshot.revision, target: "pageTask", listID: sourceID, basePageHash: hash, move: move))
     }
-    func deleteTask(_ task:PageTask,listID:String,snapshot:Snapshot)->Bool {
-        guard task.checkable != false,!task.missingSource,!task.pending,let hash=snapshot.taskPage?.hash,
-              let original=snapshot.taskLists?.first(where:{$0.id==listID}),
-              let index = original.items.firstIndex(where:{$0.id==task.id && $0.text==task.text && $0.completed==task.completed}),
-              !original.items.contains(where:{$0.parentID==task.id}),
-              !pending(target:"pageTask",revision:snapshot.revision).contains(where:{$0.listID==listID && $0.rowID==task.id}) else { return false }
-        let deleteID = UUID().uuidString
-        guard append(LocalEdit(id:deleteID,sequence:0,columnID:"tasks",rowID:task.id,operation:"delete",section:"current",baseText:task.text,text:task.text,createdAt:Date(),baseSnapshotRevision:snapshot.revision,target:"pageTask",listID:listID,baseCompleted:task.completed,basePageHash:hash)) else { return false }
-        undo?.register("מחיקה") { [weak self] in
-            self?.append(LocalEdit(id:UUID().uuidString,sequence:0,columnID:"tasks",rowID:task.id,operation:"undoDelete",section:"current",baseText:task.text,text:task.text,createdAt:Date(),baseSnapshotRevision:snapshot.revision,target:"pageTask",listID:listID,baseCompleted:task.completed,basePageHash:hash,undoDeleteID:deleteID,restoredTask:original.items[index],restoredIndex:index)) ?? false
-        }
+
+    private struct Deletion {
+        let edit: LocalEdit
+        let row: PageTask
+        let index: Int
+    }
+
+    private func enqueueDeletion(_ task: PageTask, listID: String, snapshot: Snapshot) -> Deletion? {
+        let displayed = lists(snapshot.taskLists ?? [], revision: snapshot.revision)
+        guard task.checkable != false, !task.missingSource, !task.conflict, let hash = snapshot.taskPage?.hash,
+              let list = displayed.first(where: { $0.id == listID }),
+              let index = list.items.firstIndex(where: {
+                  $0.id == task.id && $0.text == task.text && $0.completed == task.completed && $0.parentID == task.parentID
+              }),
+              !list.items.contains(where: { $0.parentID == task.id }) else { return nil }
+        let edit = LocalEdit(id: UUID().uuidString, sequence: 0, columnID: "tasks", rowID: task.id, operation: "delete",
+            section: "current", baseText: task.text, text: task.text, createdAt: Date(), baseSnapshotRevision: snapshot.revision,
+            target: "pageTask", listID: listID, baseCompleted: task.completed, basePageHash: hash)
+        return append(edit) ? Deletion(edit: edit, row: list.items[index], index: index) : nil
+    }
+
+    private func restore(_ deletion: Deletion) -> Bool {
+        let original = deletion.edit
+        guard !isConflict(original.id) else { return false }
+        return append(LocalEdit(id: UUID().uuidString, sequence: 0, columnID: "tasks", rowID: original.rowID,
+            operation: "undoDelete", section: "current", baseText: original.baseText, text: original.text, createdAt: Date(),
+            baseSnapshotRevision: original.baseSnapshotRevision, target: "pageTask", listID: original.listID,
+            baseCompleted: original.baseCompleted, basePageHash: original.basePageHash, undoDeleteID: original.id,
+            restoredTask: deletion.row, restoredIndex: deletion.index))
+    }
+
+    func deleteTask(_ task: PageTask, listID: String, snapshot: Snapshot) -> Bool {
+        guard !task.pending, let first = enqueueDeletion(task, listID: listID, snapshot: snapshot) else { return false }
+        var deletion = first
+        undo?.register("מחיקה", redo: { [weak self] in
+            guard let self, let latest = self.currentSnapshot?(),
+                  let current = self.liveTask(task.id, in: listID, snapshot: latest), current.text == task.text,
+                  current.completed == task.completed, current.parentID == task.parentID,
+                  let next = self.enqueueDeletion(current, listID: listID, snapshot: latest) else { return false }
+            deletion = next
+            return true
+        }) { [weak self] in self?.restore(deletion) ?? false }
         return true
     }
-    func toggle(_ task:PageTask,listID:String,snapshot:Snapshot)->Bool {
-        guard task.checkable != false else { return false }
-        return append(LocalEdit(id:UUID().uuidString,sequence:0,columnID:"tasks",rowID:task.id,operation:"setCompleted",section:"current",baseText:nil,text:task.text,createdAt:Date(),baseSnapshotRevision:snapshot.revision,target:"pageTask",listID:listID,baseCompleted:task.completed,completed:!task.completed,basePageHash:snapshot.taskPage?.hash))
+
+    func toggle(_ task: PageTask, listID: String, snapshot: Snapshot) -> Bool {
+        guard queueCompletion(task, listID: listID, snapshot: snapshot) else { return false }
+        let done = !task.completed
+        undo?.register(done ? "סימון משימה כהושלמה" : "החזרת משימה פתוחה", redo: { [weak self] in
+            self?.reverseCompletion(id: task.id, listID: listID, when: !done) ?? false
+        }) { [weak self] in self?.reverseCompletion(id: task.id, listID: listID, when: done) ?? false }
+        return true
+    }
+
+    private func reverseCompletion(id: String, listID: String, when expected: Bool) -> Bool {
+        guard let snapshot = currentSnapshot?(), let task = liveTask(id, in: listID, snapshot: snapshot),
+              task.completed == expected else { return false }
+        return queueCompletion(task, listID: listID, snapshot: snapshot)
+    }
+
+    private func queueCompletion(_ task: PageTask, listID: String, snapshot: Snapshot) -> Bool {
+        guard task.checkable != false, !task.missingSource, !task.conflict, let hash = snapshot.taskPage?.hash else { return false }
+        return append(LocalEdit(id: UUID().uuidString, sequence: 0, columnID: "tasks", rowID: task.id,
+            operation: "setCompleted", section: "current", baseText: nil, text: task.text, createdAt: Date(),
+            baseSnapshotRevision: snapshot.revision, target: "pageTask", listID: listID,
+            baseCompleted: task.completed, completed: !task.completed, basePageHash: hash))
     }
 
     func rows(_ column:WorkColumn,revision:Int) -> [DisplayLine] {
@@ -320,6 +568,13 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             } else { lines.append(DisplayLine(row:TaskLine(id:edit.rowID,section:edit.section,text:edit.text,url:nil),pending:true,conflict:conflict)) }
         }
         return lines
+    }
+}
+private struct BoardContentWidthKey: EnvironmentKey { static let defaultValue: CGFloat = 420 }
+extension EnvironmentValues {
+    var boardContentWidth: CGFloat {
+        get { self[BoardContentWidthKey.self] }
+        set { self[BoardContentWidthKey.self] = newValue }
     }
 }
 struct BoardScaleKey: EnvironmentKey { static let defaultValue:CGFloat = 1 }
@@ -344,6 +599,8 @@ struct RTLTextEditor: NSViewRepresentable {
     var submit:(()->Void)? = nil
     var cancel:(()->Void)? = nil
     var indent:(()->Bool)? = nil
+    var outdent:(()->Bool)? = nil
+    var backspaceAtStart:(()->Bool)? = nil
     private var font:NSFont { .systemFont(ofSize:size,weight:weight) }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context:Context) -> NSScrollView {
@@ -394,7 +651,14 @@ struct RTLTextEditor: NSViewRepresentable {
                 view.window?.selectNextKeyView(view)
                 return true
             }
-            if parent.compact && selector == #selector(NSResponder.insertBacktab(_:)) { view.window?.selectPreviousKeyView(view);return true }
+            if selector == #selector(NSResponder.insertBacktab(_:)), parent.compact {
+                if parent.outdent?() != true { view.window?.selectPreviousKeyView(view) }
+                return true
+            }
+            if selector == #selector(NSResponder.deleteBackward(_:)), modifiers.isEmpty,
+               view.selectedRange() == NSRange(location: 0, length: 0), parent.backspaceAtStart?() == true {
+                return true
+            }
             guard selector == #selector(NSResponder.insertNewline(_:)) || selector == #selector(NSResponder.insertLineBreak(_:)) ||
                 selector == NSSelectorFromString("insertNewlineIgnoringFieldEditor:") else { return false }
             if modifiers == .shift {
@@ -478,14 +742,14 @@ struct EditableRows:View {
     let directory=FileManager.default.temporaryDirectory.appendingPathComponent("dot-edit-tests-"+UUID().uuidString)
     try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
     defer { try? FileManager.default.removeItem(at:directory) }
-    let store=LocalEditStore(outboxURL:directory.appendingPathComponent("outbox.json"),acknowledgementURL:directory.appendingPathComponent("acks.json"))
+    let store=LocalEditStore(outboxURL:directory.appendingPathComponent("outbox.json"),acknowledgementURL:directory.appendingPathComponent("acks.json"),background:false)
     let snapshot=try decodeSnapshot(Data(contentsOf:statusURL)); let column=snapshot.columns.first { $0.id=="tasks" }!
     let original=store.rows(column,revision:snapshot.revision).first!.row
     try check(store.save(columnID:"tasks",row:original,text:"בדיקת עריכה",isNew:false,baseRevision:snapshot.revision),"save")
     try check(store.rows(column,revision:snapshot.revision).first?.row.text == "בדיקת עריכה","immediate overlay")
     let edit=store.outbox.edits[0]
     try check(edit.baseText==original.text && edit.sequence==1,"base text and sequence")
-    let restored=LocalEditStore(outboxURL:store.outboxURL,acknowledgementURL:store.acknowledgementURL)
+    let restored=LocalEditStore(outboxURL:store.outboxURL,acknowledgementURL:store.acknowledgementURL,background:false)
     try check(restored.outbox.edits.count==1,"persistence")
     let added=TaskLine(id:"user-test",section:"next",text:"",url:nil)
     try check(store.save(columnID:"tasks",row:added,text:"שורה חדשה",isNew:true,baseRevision:snapshot.revision),"add")
@@ -527,7 +791,7 @@ struct EditableRows:View {
     let addition=EditDraft(row:TaskLine(id:"new-page-row",section:"current",text:"",url:nil),isNew:true,revision:snapshot.revision,target:"pageTask",listID:page.id,pageHash:"hash-a")
     try check(store.saveDraft(addition,columnID:"tasks",text:"תוספת"),"new Page task")
     try check(store.lists([page],revision:snapshot.revision)[0].items.last?.id=="new-page-row","new Page row visible")
-    let fresh=LocalEditStore(outboxURL:store.outboxURL,acknowledgementURL:store.acknowledgementURL)
+    let fresh=LocalEditStore(outboxURL:store.outboxURL,acknowledgementURL:store.acknowledgementURL,background:false)
     try check(fresh.outbox.schemaVersion==2 && fresh.outbox.edits.count==store.outbox.edits.count,"v2 reload persistence")
     try check(!store.toggle(PageTask(id:"context",text:"הקשר",completed:false,checkable:false),listID:page.id,snapshot:snapshot),"noncheckbox context protected")
     try check(store.rows(column,revision:snapshot.revision).allSatisfy { $0.id != "title" && $0.id != "task-a" },"Page/title ops do not corrupt legacy rows")
@@ -551,7 +815,7 @@ struct EditableRows:View {
     let converted=store.lists([PageTaskList(id:page.id,title:page.title,items:[context])],revision:snapshot.revision)[0].items.first(where:{$0.id==context.id})
     try check(converted?.checkable==true && converted?.completed==false && converted?.text=="טקסט משימה","conversion displays new circle and edited text")
     let draftFile = directory.appendingPathComponent("drafts.json")
-    let draftStore = DraftStore(url: draftFile, submitted: [])
+    let draftStore = DraftStore(url: draftFile, submitted: [], background: false)
     let childContext = EditDraft(row:TaskLine(id:UUID().uuidString,section:"current",text:"",url:nil),
                                  isNew:true,revision:snapshot.revision,target:"pageTask",listID:page.id,
                                  pageHash:String(repeating:"a",count:64),parentID:context.id)
@@ -568,4 +832,59 @@ struct EditableRows:View {
     try check(DraftStore(url:draftFile,submitted:Set(store.outbox.edits.map(\.id))).available.isEmpty,"a submitted draft is not offered again")
     print("PASS draft recovery: local persistence, frozen parent and source, idempotent save, submitted draft suppression")
     print("PASS 34 edit tests (v1 and Page v2): save, overlay, base version, persistence, add, pending receipt, applied receipt, conflict retention, empty guard, column guard, safe links, isolated files")
+}
+
+@MainActor func runInteractionTests() throws {
+    func check(_ ok: @autoclosure () -> Bool, _ detail: String) throws {
+        if !ok() { throw NSError(domain: "InteractionTests", code: 1, userInfo: [NSLocalizedDescriptionKey: detail]) }
+    }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let journal = root.appendingPathComponent("edits.json")
+    let edits = LocalEditStore(outboxURL: journal, acknowledgementURL: root.appendingPathComponent("acks.json"))
+    let undo = BoardUndo()
+    edits.undo = undo
+    let row = PageTask(id: UUID().uuidString, text: "בדיקה", completed: false)
+    let list = PageTaskList(id: UUID().uuidString, title: "בדיקה", items: [row])
+    let date = Date()
+    let page = PageProvenance(pageID: "demo", blockID: UUID().uuidString, hash: String(repeating: "a", count: 64), checkedAt: date)
+    let snapshot = Snapshot(schemaVersion: 1, revision: 1, updatedAt: date, checkedAt: date,
+                            syncMode: "manual", syncNote: "fixture", columns: [], taskLists: [list], taskPage: page)
+    edits.currentSnapshot = { snapshot }
+    let fd = open(journal.appendingPathExtension("lock").path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    defer { close(fd) }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    var locked = true
+    defer { if locked { flock(fd, LOCK_UN) } }
+    let begin = ProcessInfo.processInfo.systemUptime
+    try check(edits.toggle(row, listID: list.id, snapshot: snapshot), "accept completion while the disk is locked")
+    let elapsed = ProcessInfo.processInfo.systemUptime - begin
+    try check(elapsed < 0.1, "the edit did not wait for the file lock")
+    try check(edits.lists([list], revision: 1).first?.items.first?.completed == true, "optimistic completion")
+    try check(!FileManager.default.fileExists(atPath: journal.path), "journal cannot be written while locked")
+    undo.perform()
+    try check(edits.lists([list], revision: 1).first?.items.first?.completed == false, "undo optimistic completion")
+    undo.perform(redo: true)
+    try check(edits.lists([list], revision: 1).first?.items.first?.completed == true, "redo optimistic completion")
+    let newID = UUID().uuidString
+    let draft = EditDraft(row: TaskLine(id: newID, section: "current", text: "", url: nil), isNew: true,
+                          revision: 1, target: "pageTask", listID: list.id, pageHash: page.hash, afterID: row.id)
+    try check(edits.saveDraft(draft, columnID: "tasks", text: "בדיקה חדשה"), "add a following sibling")
+    undo.perform()
+    try check(edits.lists([list], revision: 1).first?.items.count == 1, "undo creation before sync")
+    undo.perform(redo: true)
+    try check(edits.lists([list], revision: 1).first?.items.last?.id == newID, "redo preserves new row identity")
+    flock(fd, LOCK_UN)
+    locked = false
+    let deadline = Date().addingTimeInterval(3)
+    while edits.hasUnwrittenEdits && Date() < deadline {
+        _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    try check(!edits.hasUnwrittenEdits, "queued changes drain when the lock releases")
+    let saved = try editDecoder().decode(EditOutbox.self, from: Data(contentsOf: journal))
+    try check(saved.edits.map(\.operation) == ["setCompleted", "setCompleted", "setCompleted", "add", "delete", "undoDelete"],
+              "ordered transactions and inverse deletion are durable")
+    print("PASS queued interaction, undo/redo and stable creation while writes are locked; enqueue \(Int(elapsed * 1000)) ms")
 }
