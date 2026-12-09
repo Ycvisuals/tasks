@@ -4,7 +4,7 @@ import SwiftUI
 /// Freeze the row and its source version when editing begins, including across a restart.
 struct InlineEditableText: View {
     let text: String
-    var size: CGFloat = 10.5
+    var size: CGFloat = BoardText.body
     var weight: Font.Weight = .regular
     var lineLimit: Int? = nil
     var pending: Bool = false
@@ -24,7 +24,7 @@ struct InlineEditableText: View {
     var onDraftPlaced: ((TaskDraftPosition) -> Void)? = nil
     var onPrevious: ((Bool) -> Void)? = nil
     var editRequest: UUID? = nil
-    var onSave: (() -> Void)? = nil
+    var onSave: ((EditDraft) -> Void)? = nil
     var makeCheckable: ((String, String) -> Bool)? = nil
     var focusID: TaskFocusID? = nil
     var onSpace: (() -> Void)? = nil
@@ -34,6 +34,7 @@ struct InlineEditableText: View {
     let context: EditDraft
 
     @Environment(\.boardScale) private var scale
+    @Environment(\.boardTextSize) private var textSize
     @Environment(\.taskKeyboard) private var keyboard
     @EnvironmentObject private var drafts: DraftStore
     @EnvironmentObject private var edits: LocalEditStore
@@ -74,14 +75,15 @@ struct InlineEditableText: View {
                                           isVisible: isVisible, submit: submitTask, cancel: discard,
                                           indent: indent, outdent: outdent, backspaceAtStart: backspaceAtStart)
                                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
-                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(mint.opacity(0.55)).allowsHitTesting(false))
+                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(boardAccent.opacity(0.55)).allowsHitTesting(false))
                                 .help("Enter למשימה הבאה · Shift+Enter לשורה חדשה · Esc לביטול" +
                                       (onIndent != nil || draftIndentTarget != nil ? " · Tab לתת־משימה":""))
                                 .accessibilityLabel("עריכת טקסט")
                         } else {
-                            InlineRTLTextField(text: value, size: size * scale, weight: nativeWeight, isVisible: isVisible,
+                            let pointSize = size * scale * textSize.scale
+                            InlineRTLTextField(text: value, size: pointSize, weight: nativeWeight, isVisible: isVisible,
                                                submit: { commit() }, cancel: discard)
-                                .frame(minHeight: max(23, size * scale + 11))
+                                .frame(minHeight: max(23, pointSize + 11))
                                 .help("Enter לשמירה · Esc לביטול").accessibilityLabel("עריכת טקסט")
                         }
                         if sessionConvert != nil {
@@ -92,19 +94,18 @@ struct InlineEditableText: View {
                     }
                     if saveFailed {
                         Text("לא ניתן לשמור. הטקסט נשאר כאן לתיקון או לניסיון נוסף.")
-                            .font(.system(size: 9)).foregroundStyle(.orange)
+                            .boardFont(BoardText.caption).foregroundStyle(.orange)
                     } else if sourceChanged {
                         Text("המקור עודכן בזמן העריכה. הטיוטה שלך נשמרה.")
-                            .font(.system(size: 9)).foregroundStyle(.secondary)
+                            .boardFont(BoardText.caption).foregroundStyle(.secondary)
                     }
                 }
                 .background(OutsideEditorClick(enabled:isVisible,action:clickAway))
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(displayText)
-                        .font(.system(size: size * scale, weight: weight))
+                    Text(rtl(text))
+                        .boardFont(size, weight: weight)
                         .lineLimit(lineLimit)
-                        .minimumScaleFactor(lineLimit == 1 ? 0.85:1)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -211,10 +212,6 @@ struct InlineEditableText: View {
         else if singleClick == nil && doubleClick == nil { rowFocused = true }
     }
 
-    private var displayText: String {
-        // Directional embeddings belong to display only, never the stored draft.
-        text.components(separatedBy: "\n").map { "\u{202B}" + $0 + "\u{202C}" }.joined(separator: "\n")
-    }
     private func beginEditing() {
         guard editable, !editing, let saved = drafts.begin(context, columnID: columnID) else { return }
         session = saved
@@ -248,11 +245,11 @@ struct InlineEditableText: View {
     }
 
     private func placeDraft(_ placement: TaskDraftPosition) -> Bool {
-        guard let current = session, let onDraftPlaced,
-              (current.context.parentID != placement.parentID || current.context.afterID != placement.afterID) else { return false }
+        guard let current = session, let onDraftPlaced, current.context.position != placement else { return false }
         var context = current.context
         context.parentID = placement.parentID
         context.afterID = placement.afterID
+        context.beforeID = placement.beforeID
         let next = LocalDraft(id: current.id, columnID: current.columnID, context: context, text: draft)
         drafts.update(next, text: draft)
         session = next
@@ -276,7 +273,7 @@ struct InlineEditableText: View {
         let saved = edits.saveDraft(session.context, columnID: session.columnID, text: draft, editID: session.id)
         if saved {
             drafts.finishSubmitted(session, journal: edits)
-            onSave?()
+            onSave?(session.context)
         }
         return saved
     }
@@ -294,13 +291,17 @@ struct InlineEditableText: View {
         finishEditing(restoreFocus:restoreFocus)
     }
     private func submitTask() {
-        guard let onCreateSibling else { commit(); return }
         guard editing else { return }
-        if context.isNew && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let session else { return }
+            if !session.context.isNew {
+                guard edits.deleteClearedTask(session.context, editID: session.id) else { saveFailed = true; return }
+                drafts.finishSubmitted(session, journal: edits)
+            }
             finishEditing()
             return
         }
-        guard !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { saveFailed=true;return }
+        guard let onCreateSibling else { commit(); return }
         if draft != baseline || initialConflict {
             guard saveSession() else { saveFailed=true;return }
         }
@@ -375,6 +376,8 @@ private struct InlineRTLTextField: NSViewRepresentable {
     let submit: () -> Void
     let cancel: () -> Void
 
+    private var font: NSFont { .systemFont(ofSize: size, weight: weight) }
+
     final class Field: NSTextField {
         var allowsEditingFocus = true
         private var requestedInitialFocus = false
@@ -397,8 +400,7 @@ private struct InlineRTLTextField: NSViewRepresentable {
         }
         func configureEditor() {
             guard let editor = currentEditor() as? NSTextView else { return }
-            editor.baseWritingDirection = .rightToLeft
-            editor.alignment = .right
+            editor.useBoardWritingDirection()
         }
     }
     final class Coordinator: NSObject, NSTextFieldDelegate {
@@ -431,7 +433,7 @@ private struct InlineRTLTextField: NSViewRepresentable {
         let field = Field()
         field.delegate = context.coordinator
         field.stringValue = text
-        field.font = .systemFont(ofSize: size, weight: weight)
+        field.font = font
         field.alignment = .right
         field.baseWritingDirection = .rightToLeft
         field.allowsEditingFocus = isVisible
@@ -442,7 +444,7 @@ private struct InlineRTLTextField: NSViewRepresentable {
         field.bezelStyle = .roundedBezel
         field.drawsBackground = true
         field.backgroundColor = .textBackgroundColor
-        field.textColor = .labelColor
+        field.textColor = BoardPalette.textColor
         field.usesSingleLineMode = true
         field.cell?.isScrollable = true
         field.focusRingType = .exterior
@@ -457,6 +459,10 @@ private struct InlineRTLTextField: NSViewRepresentable {
         field.isEditable = isVisible
         field.isSelectable = isVisible
         if field.stringValue != text { field.stringValue = text }
-        field.font = .systemFont(ofSize: size, weight: weight)
+        let editor = field.currentEditor() as? NSTextView
+        if field.font != font && editor?.hasMarkedText() != true {
+            field.font = font
+            editor?.font = font
+        }
     }
 }

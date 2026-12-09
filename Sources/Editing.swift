@@ -34,6 +34,8 @@ struct LocalEdit: Codable, Identifiable, Equatable {
     var restoredTask: PageTask? = nil
     var restoredIndex: Int? = nil
     var afterID: String? = nil
+    var beforeID: String? = nil
+    var promotedChildIDs: [String]? = nil
     var move: PageTaskMove? = nil
 }
 struct EditOutbox: Codable, Equatable {
@@ -309,10 +311,17 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
         var lists=source
         let listEdits=pending(target:"pageList",revision:revision)
         let taskEdits=pending(target:"pageTask",revision:revision)
-        for e in listEdits+taskEdits.filter({ $0.operation != "move" }) {
+        for e in listEdits.filter({ $0.operation == "add" }) {
+            if let id = e.listID, !lists.contains(where: { $0.id == id }) {
+                lists.append(PageTaskList(id: id, title: e.text, items: []))
+            }
+        }
+        for e in listEdits.filter({ $0.operation == "rename" }) + taskEdits.filter({ $0.operation != "move" }) {
             if let id=e.listID,!lists.contains(where:{ $0.id==id }) { lists.append(PageTaskList(id:id,title:"עריכות שמורות · מקור שהשתנה",items:[])) }
         }
-        for e in listEdits { if let i=lists.firstIndex(where:{ $0.id==e.listID }) { lists[i].title=e.text } }
+        for e in listEdits where e.operation == "rename" {
+            if let i=lists.firstIndex(where:{ $0.id==e.listID }) { lists[i].title=e.text }
+        }
         let reversedDeletes = Set(taskEdits.filter { $0.operation == "undoDelete" && !isConflict($0.id) }.compactMap(\.undoDeleteID))
         for e in taskEdits {
             guard let i=lists.firstIndex(where:{ $0.id==e.listID }) else { continue }
@@ -326,6 +335,13 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             }
             if e.operation == "delete" && reversedDeletes.contains(e.id) { continue }
             if e.operation=="delete" && !isConflict(e.id) {
+                if let task = lists[i].items.first(where: { $0.id == e.rowID }), let children = e.promotedChildIDs {
+                    let promoted = Set(children)
+                    for index in lists[i].items.indices where lists[i].items[index].parentID == task.id &&
+                        promoted.contains(lists[i].items[index].id) {
+                        lists[i].items[index].parentID = task.parentID
+                    }
+                }
                 lists[i].items.removeAll { $0.id==e.rowID }
                 continue
             }
@@ -336,6 +352,13 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
                     restored.missingSource = restored.conflict
                     let index = max(0, min(e.restoredIndex ?? lists[i].items.count, lists[i].items.count))
                     lists[i].items.insert(restored, at: index)
+                    if !restored.conflict, let children = e.promotedChildIDs {
+                        let promoted = Set(children)
+                        for child in lists[i].items.indices where promoted.contains(lists[i].items[child].id) &&
+                            lists[i].items[child].parentID == restored.parentID {
+                            lists[i].items[child].parentID = restored.id
+                        }
+                    }
                 }
                 continue
             }
@@ -344,8 +367,8 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
                 if lists.contains(where:{ $0.id != e.listID && $0.items.contains(where:{ $0.id==e.rowID && !$0.missingSource }) }) { continue }
                 let new=PageTask(id:e.rowID,text:e.operation=="setCompleted" ? e.text:e.baseText ?? e.text,completed:e.baseCompleted ?? false,parentID:e.parentID,pending:true,conflict:e.operation != "add",missingSource:e.operation != "add")
                 let rows=lists[i].items
-                if let after=e.afterID, let anchor=rows.first(where:{$0.id==after}), anchor.parentID==e.parentID,
-                   let index=PageTaskTree(rows).endOfBranch(after,in:rows) {
+                let position = TaskDraftPosition(parentID: e.parentID, afterID: e.afterID, beforeID: e.beforeID)
+                if e.operation == "add", let index = position.insertionIndex(in: rows, tree: PageTaskTree(rows)) {
                     lists[i].items.insert(new,at:index)
                 } else {
                     lists[i].items.append(new)
@@ -360,8 +383,52 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             lists[i].items[j].pending=true
             lists[i].items[j].conflict=lists[i].items[j].conflict || isConflict(e.id)
         }
+        for e in listEdits where e.operation == "delete" && !isConflict(e.id) {
+            lists.removeAll { $0.id == e.listID && $0.items.isEmpty && $0.title == e.baseText }
+        }
         projection = (revision, source, lists)
         return lists
+    }
+
+    func addTaskList(named title: String, snapshot: Snapshot) -> Bool {
+        let current = lists(snapshot.taskLists ?? [], revision: snapshot.revision)
+        guard let hash = snapshot.taskPage?.hash, snapshot.taskLists != nil else {
+            error = "רשימות המשימות עדיין לא זמינות לסנכרון."
+            return false
+        }
+        guard !title.isEmpty, title.unicodeScalars.count <= 120, title.unicodeScalars.allSatisfy({ $0.value >= 32 }) else {
+            error = "יש להזין שם של עד 120 תווים בשורה אחת."
+            return false
+        }
+        guard current.count < 12 else {
+            error = "אפשר להחזיק עד 12 רשימות משימות."
+            return false
+        }
+        guard !current.contains(where: { $0.title.localizedCaseInsensitiveCompare(title) == .orderedSame }) else {
+            error = "כבר קיימת רשימה בשם הזה."
+            return false
+        }
+        return append(LocalEdit(id: UUID().uuidString, sequence: 0, columnID: "tasks", rowID: "title",
+            operation: "add", section: "current", baseText: nil, text: title, createdAt: Date(),
+            baseSnapshotRevision: snapshot.revision, target: "pageList", listID: UUID().uuidString, basePageHash: hash))
+    }
+
+    func canDeleteList(_ list: PageTaskList, snapshot: Snapshot) -> Bool {
+        guard let source = snapshot.taskLists, source.count > 1, list.items.isEmpty,
+              source.contains(where: { $0.id == list.id && $0.title == list.title && $0.items.isEmpty }) else {
+            return false
+        }
+        return !pending(target: "pageList", revision: snapshot.revision)
+            .contains { $0.listID == list.id && !isConflict($0.id) } &&
+            !pending(target: "pageTask", revision: snapshot.revision)
+            .contains { $0.listID == list.id || $0.move?.destinationListID == list.id }
+    }
+
+    func deleteTaskList(_ list: PageTaskList, snapshot: Snapshot) -> Bool {
+        guard let hash = snapshot.taskPage?.hash, canDeleteList(list, snapshot: snapshot) else { return false }
+        return append(LocalEdit(id: UUID().uuidString, sequence: 0, columnID: "tasks", rowID: "title",
+            operation: "delete", section: "current", baseText: list.title, text: list.title, createdAt: Date(),
+            baseSnapshotRevision: snapshot.revision, target: "pageList", listID: list.id, basePageHash: hash))
     }
     func saveDraft(_ draft:EditDraft,columnID:String,text:String,editID:String = UUID().uuidString)->Bool {
         guard let target=draft.target else {
@@ -374,15 +441,16 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             error="יש להזין טקסט שאינו ריק, עד 120 תווים בכותרת או 2,000 במשימה."
             return false
         }
-        if draft.parentID != nil || draft.afterID != nil {
-            guard isTask,draft.isNew,draft.parentID != draft.row.id,draft.afterID != draft.row.id else { return false }
+        if draft.parentID != nil || draft.afterID != nil || draft.beforeID != nil {
+            guard isTask, draft.isNew, ![draft.parentID, draft.afterID, draft.beforeID].contains(draft.row.id),
+                  draft.afterID == nil || draft.beforeID == nil else { return false }
         }
         if !draft.isNew && draft.baseText == nil && cleaned==draft.row.text { return true }
         let edit = LocalEdit(id: editID, sequence: 0, columnID: columnID, rowID: draft.row.id,
             operation: draft.isNew ? "add" : isTask ? "replace" : "rename", section: "current",
             baseText: draft.isNew ? nil : draft.baseText ?? draft.row.text, text: cleaned, createdAt: Date(),
             baseSnapshotRevision: draft.revision, target: target, listID: draft.listID, basePageHash: draft.pageHash,
-            parentID: draft.parentID, afterID: draft.afterID)
+            parentID: draft.parentID, afterID: draft.afterID, beforeID: draft.beforeID)
         guard append(edit) else { return false }
         if isTask, let listID = draft.listID {
             if draft.isNew {
@@ -469,7 +537,11 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
 
     private func enqueueMove(_ task: PageTask, from sourceID: String, to destinationID: String, placement: TaskPlacement,
                              branch expectedIDs: Set<String>, snapshot: Snapshot, displayed: [PageTaskList]) -> Bool {
-        guard let hash = snapshot.taskPage?.hash, snapshot.taskLists?.contains(where: { $0.id == destinationID }) == true,
+        let verifiedDestination = snapshot.taskLists?.contains(where: { $0.id == destinationID }) == true
+        let pendingDestination = pending(target: "pageList", revision: snapshot.revision).contains {
+            $0.operation == "add" && $0.listID == destinationID && !isConflict($0.id)
+        }
+        guard let hash = snapshot.taskPage?.hash, verifiedDestination || pendingDestination,
               let index = displayed.firstIndex(where: { $0.id == sourceID }),
               task.checkable != false, !task.missingSource, !task.conflict else { return false }
         let rows = displayed[index].items
@@ -490,17 +562,20 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
         let index: Int
     }
 
-    private func enqueueDeletion(_ task: PageTask, listID: String, snapshot: Snapshot) -> Deletion? {
+    private func enqueueDeletion(_ task: PageTask, listID: String, snapshot: Snapshot, promoteChildren: Bool = false,
+                                 editID: String = UUID().uuidString) -> Deletion? {
         let displayed = lists(snapshot.taskLists ?? [], revision: snapshot.revision)
         guard task.checkable != false, !task.missingSource, !task.conflict, let hash = snapshot.taskPage?.hash,
               let list = displayed.first(where: { $0.id == listID }),
               let index = list.items.firstIndex(where: {
                   $0.id == task.id && $0.text == task.text && $0.completed == task.completed && $0.parentID == task.parentID
-              }),
-              !list.items.contains(where: { $0.parentID == task.id }) else { return nil }
-        let edit = LocalEdit(id: UUID().uuidString, sequence: 0, columnID: "tasks", rowID: task.id, operation: "delete",
-            section: "current", baseText: task.text, text: task.text, createdAt: Date(), baseSnapshotRevision: snapshot.revision,
-            target: "pageTask", listID: listID, baseCompleted: task.completed, basePageHash: hash)
+              }) else { return nil }
+        let children = list.items.filter { $0.parentID == task.id }
+        guard children.isEmpty || (promoteChildren && children.allSatisfy { !$0.conflict && !$0.missingSource }) else { return nil }
+        let edit = LocalEdit(id: editID, sequence: 0, columnID: "tasks", rowID: task.id, operation: "delete",
+            section: "current", baseText: task.text, text: task.text, createdAt: Date(),
+            baseSnapshotRevision: snapshot.revision, target: "pageTask", listID: listID, baseCompleted: task.completed,
+            basePageHash: hash, promotedChildIDs: children.isEmpty ? nil : children.map(\.id))
         return append(edit) ? Deletion(edit: edit, row: list.items[index], index: index) : nil
     }
 
@@ -511,17 +586,33 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
             operation: "undoDelete", section: "current", baseText: original.baseText, text: original.text, createdAt: Date(),
             baseSnapshotRevision: original.baseSnapshotRevision, target: "pageTask", listID: original.listID,
             baseCompleted: original.baseCompleted, basePageHash: original.basePageHash, undoDeleteID: original.id,
-            restoredTask: deletion.row, restoredIndex: deletion.index))
+            restoredTask: deletion.row, restoredIndex: deletion.index, promotedChildIDs: original.promotedChildIDs))
     }
 
     func deleteTask(_ task: PageTask, listID: String, snapshot: Snapshot) -> Bool {
-        guard !task.pending, let first = enqueueDeletion(task, listID: listID, snapshot: snapshot) else { return false }
+        guard !task.pending else { return false }
+        return deleteTask(task, listID: listID, snapshot: snapshot, promoteChildren: false)
+    }
+
+    func deleteClearedTask(_ draft: EditDraft, editID: String) -> Bool {
+        guard !draft.isNew, draft.target == "pageTask", let listID = draft.listID, let snapshot = currentSnapshot?(),
+              let row = liveTask(draft.id, in: listID, snapshot: snapshot), row.text == draft.row.text else { return false }
+        return deleteTask(row, listID: listID, snapshot: snapshot, promoteChildren: true, editID: editID)
+    }
+
+    private func deleteTask(_ task: PageTask, listID: String, snapshot: Snapshot, promoteChildren: Bool,
+                            editID: String = UUID().uuidString) -> Bool {
+        guard let first = enqueueDeletion(task, listID: listID, snapshot: snapshot, promoteChildren: promoteChildren,
+                                          editID: editID) else { return false }
         var deletion = first
         undo?.register("מחיקה", redo: { [weak self] in
             guard let self, let latest = self.currentSnapshot?(),
                   let current = self.liveTask(task.id, in: listID, snapshot: latest), current.text == task.text,
                   current.completed == task.completed, current.parentID == task.parentID,
-                  let next = self.enqueueDeletion(current, listID: listID, snapshot: latest) else { return false }
+                  let list = self.lists(latest.taskLists ?? [], revision: latest.revision).first(where: { $0.id == listID }),
+                  list.items.filter({ $0.parentID == task.id }).map(\.id) == (deletion.edit.promotedChildIDs ?? []),
+                  let next = self.enqueueDeletion(current, listID: listID, snapshot: latest,
+                                                   promoteChildren: promoteChildren) else { return false }
             deletion = next
             return true
         }) { [weak self] in self?.restore(deletion) ?? false }
@@ -571,29 +662,116 @@ func editEncoder() -> JSONEncoder { let e=JSONEncoder(); e.dateEncodingStrategy 
     }
 }
 private struct BoardContentWidthKey: EnvironmentKey { static let defaultValue: CGFloat = 420 }
+private struct BoardScrollHeightKey: EnvironmentKey { static let defaultValue = boardBaseHeight }
 extension EnvironmentValues {
     var boardContentWidth: CGFloat {
         get { self[BoardContentWidthKey.self] }
         set { self[BoardContentWidthKey.self] = newValue }
     }
+    var boardScrollHeight: CGFloat {
+        get { self[BoardScrollHeightKey.self] }
+        set { self[BoardScrollHeightKey.self] = newValue }
+    }
 }
+
+struct CategoryScrollView<Content: View>: View {
+    @Environment(\.boardScrollHeight) private var availableHeight
+    @Environment(\.layoutDirection) private var direction
+    @State private var contentHeight: CGFloat?
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let limit = availableHeight * 0.58
+        let scrollbarEdge: Edge.Set = direction == .rightToLeft ? .leading : .trailing
+        let scrollbarInset: CGFloat = (contentHeight ?? 0) > limit ? 12 : 0
+        ScrollView(.vertical) {
+            content()
+                .padding(scrollbarEdge, scrollbarInset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { contentHeight = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.visible)
+        .frame(height: min(contentHeight ?? limit, limit))
+    }
+}
+enum BoardText {
+    static let body: CGFloat = 14
+    static let caption: CGFloat = 12
+    static let heading: CGFloat = 16
+}
+
+enum BoardTextSize: Int, CaseIterable {
+    case small = 12, regular = 14, large = 16, extraLarge = 18
+
+    var scale: CGFloat { CGFloat(rawValue) / BoardText.body }
+    var title: String {
+        switch self {
+        case .small: return "Small"
+        case .regular: return "Regular"
+        case .large: return "Large"
+        case .extraLarge: return "Extra Large"
+        }
+    }
+}
+
+private struct BoardTextSizeKey: EnvironmentKey { static let defaultValue = BoardTextSize.regular }
+extension EnvironmentValues {
+    var boardTextSize: BoardTextSize {
+        get { self[BoardTextSizeKey.self] }
+        set { self[BoardTextSizeKey.self] = newValue }
+    }
+}
+
 struct BoardScaleKey: EnvironmentKey { static let defaultValue:CGFloat = 1 }
 extension EnvironmentValues { var boardScale:CGFloat { get { self[BoardScaleKey.self] } set { self[BoardScaleKey.self]=newValue } } }
 struct BoardFont: ViewModifier {
-    let size:CGFloat; var weight:Font.Weight = .regular
-    @Environment(\.boardScale) var scale
-    func body(content:Content) -> some View { content.font(.system(size:size*scale,weight:weight)) }
+    let size: CGFloat
+    let weight: Font.Weight
+    var scalesWithText = true
+    @Environment(\.boardScale) private var scale
+    @Environment(\.boardTextSize) private var textSize
+
+    func body(content: Content) -> some View {
+        let pointSize = size * scale * (scalesWithText ? textSize.scale : 1)
+        content.font(.system(size: pointSize, weight: weight))
+    }
 }
-extension View { func boardFont(_ size:CGFloat,weight:Font.Weight = .regular) -> some View { modifier(BoardFont(size:size,weight:weight)) } }
-// Explicit paragraph embedding prevents an initial Latin product name from changing Hebrew direction.
-func rtl(_ text:String) -> String { text.components(separatedBy:"\n").map { "\u{202B}"+$0+"\u{202C}" }.joined(separator:"\n") }
+extension View {
+    func boardFont(_ size: CGFloat, weight: Font.Weight = .regular) -> some View {
+        modifier(BoardFont(size: size, weight: weight))
+    }
+    func boardIconFont(_ size: CGFloat, weight: Font.Weight = .regular) -> some View {
+        modifier(BoardFont(size: size, weight: weight, scalesWithText: false))
+    }
+}
+// The marks set the display paragraph direction while keeping the text itself intact.
+func rtl(_ text: String) -> String {
+    text.components(separatedBy: "\n").map { "\u{200F}\u{2067}" + $0 + "\u{2069}" }.joined(separator: "\n")
+}
+extension NSTextView {
+    func useBoardWritingDirection(alignment: NSTextAlignment = .right) {
+        guard !hasMarkedText() else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment
+        paragraph.baseWritingDirection = .rightToLeft
+        if defaultParagraphStyle != paragraph { defaultParagraphStyle = paragraph }
+        if self.alignment != alignment { self.alignment = alignment }
+        if baseWritingDirection != .rightToLeft { baseWritingDirection = .rightToLeft }
+        var attributes = typingAttributes
+        if (attributes[.paragraphStyle] as? NSParagraphStyle) != paragraph {
+            attributes[.paragraphStyle] = paragraph
+            typingAttributes = attributes
+        }
+    }
+}
 func safeURL(_ value:String?) -> URL? {
     guard let value,let url=URL(string:value),["https","http"].contains(url.scheme?.lowercased() ?? ""),let host=url.host,!host.isEmpty,url.user==nil,url.password==nil else { return nil }; return url
 }
 struct RTLTextEditor: NSViewRepresentable {
     @Binding var text:String
     var compact=false
-    var size:CGFloat=13
+    var size:CGFloat=BoardText.body
     var weight:NSFont.Weight = .regular
     var isVisible=true
     var submit:(()->Void)? = nil
@@ -601,17 +779,18 @@ struct RTLTextEditor: NSViewRepresentable {
     var indent:(()->Bool)? = nil
     var outdent:(()->Bool)? = nil
     var backspaceAtStart:(()->Bool)? = nil
-    private var font:NSFont { .systemFont(ofSize:size,weight:weight) }
+    @Environment(\.boardTextSize) private var textSize
+    private var font: NSFont { .systemFont(ofSize: size * textSize.scale, weight: weight) }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context:Context) -> NSScrollView {
         let scroll=NSTextView.scrollableTextView(); let view=scroll.documentView as! NSTextView
-        let paragraph=NSMutableParagraphStyle(); paragraph.alignment = .right; paragraph.baseWritingDirection = .rightToLeft
         view.delegate=context.coordinator; view.isRichText=false; view.allowsUndo=true
         view.isEditable=isVisible; view.isSelectable=isVisible; view.font=font
-        view.defaultParagraphStyle=paragraph; view.alignment = .right; view.baseWritingDirection = .rightToLeft; view.textColor = .labelColor
+        view.textColor = BoardPalette.textColor
         view.backgroundColor = .clear; view.drawsBackground=false
         view.textContainerInset=compact ? NSSize(width:3,height:4) : NSSize(width:8,height:8)
         view.isAutomaticQuoteSubstitutionEnabled=false; view.string=text
+        view.useBoardWritingDirection()
         scroll.drawsBackground=false; scroll.autohidesScrollers=true; scroll.scrollerStyle = .overlay
         if submit != nil {
             view.setAccessibilityLabel("עריכת טקסט")
@@ -628,7 +807,13 @@ struct RTLTextEditor: NSViewRepresentable {
         let view=scroll.documentView as! NSTextView
         view.isEditable=isVisible; view.isSelectable=isVisible
         if !isVisible && view.window?.firstResponder===view { view.window?.makeFirstResponder(nil) }
-        if !view.hasMarkedText() && view.string != text { view.string=text }
+        if !view.hasMarkedText() {
+            if view.font != font { view.font = font }
+            if view.string != text {
+                view.string = text
+                view.useBoardWritingDirection()
+            }
+        }
     }
     func sizeThatFits(_ proposal:ProposedViewSize,nsView:NSScrollView,context:Context)->CGSize? {
         guard compact,let width=proposal.width,width.isFinite else { return nil }
@@ -639,7 +824,11 @@ struct RTLTextEditor: NSViewRepresentable {
     class Coordinator:NSObject,NSTextViewDelegate {
         var parent:RTLTextEditor
         init(_ parent:RTLTextEditor) { self.parent=parent }
-        func textDidChange(_ notification:Notification) { if parent.isVisible,let view=notification.object as? NSTextView { parent.text=view.string } }
+        func textDidChange(_ notification: Notification) {
+            guard parent.isVisible, let view = notification.object as? NSTextView else { return }
+            view.useBoardWritingDirection()
+            parent.text = view.string
+        }
         func textView(_ view:NSTextView,doCommandBy selector:Selector)->Bool {
             guard parent.isVisible else { return true }
             guard !view.hasMarkedText() else { return false }
@@ -682,37 +871,53 @@ struct EditDraft:Codable, Identifiable {
     var pageHash:String? = nil
     var parentID:String? = nil
     var afterID:String? = nil
+    var beforeID:String? = nil
     var id:String { row.id }
+    var position: TaskDraftPosition { TaskDraftPosition(parentID: parentID, afterID: afterID, beforeID: beforeID) }
 }
 struct EditLinePopover:View {
     let draft:EditDraft
+    @ObservedObject var layout: LayoutStore
     let save:(String)->Bool
     let cancel:()->Void
     let draftChanged:(String)->Void
     let nextTask:(()->Void)?
+    let deleteCleared: (() -> Bool)?
     let restored:Bool
     @State var text:String
     @State var failed=false
-    init(draft:EditDraft,initialText:String?=nil,restored:Bool=false,save:@escaping(String)->Bool,cancel:@escaping()->Void,draftChanged:@escaping(String)->Void={_ in},nextTask:(()->Void)?=nil) {
-        self.draft=draft;self.save=save;self.cancel=cancel;self.draftChanged=draftChanged;self.restored=restored;self.nextTask=nextTask
+    init(draft:EditDraft,layout:LayoutStore,initialText:String?=nil,restored:Bool=false,save:@escaping(String)->Bool,cancel:@escaping()->Void,draftChanged:@escaping(String)->Void={_ in},nextTask:(()->Void)?=nil,deleteCleared:(()->Bool)?=nil) {
+        self.draft=draft;self.layout=layout;self.save=save;self.cancel=cancel;self.draftChanged=draftChanged;self.restored=restored;self.nextTask=nextTask
+        self.deleteCleared = deleteCleared
         _text=State(initialValue:initialText ?? draft.row.text)
     }
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
-            Text(restored ? "המשך טיוטה" : draft.isNew ? "הוספת משימה":["pageList","columnTitle"].contains(draft.target ?? "") ? "עריכת כותרת":"עריכת השורה").font(.system(size:15,weight:.semibold))
-            if let base=draft.baseText,base != draft.row.text {
-                Text(rtl("המקור השתנה במקביל: "+base)).font(.system(size:10)).foregroundStyle(.orange).lineLimit(3)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(restored ? "המשך טיוטה" : draft.isNew ? "הוספת משימה":["pageList","columnTitle"].contains(draft.target ?? "") ? "עריכת כותרת":"עריכת השורה").boardFont(15,weight:.semibold)
+                    if let base=draft.baseText,base != draft.row.text {
+                        Text(rtl("המקור השתנה במקביל: "+base)).boardFont(BoardText.caption).foregroundStyle(.orange).lineLimit(3)
+                    }
+                    RTLTextEditor(text:Binding(get:{text},set:{ value in text=value;draftChanged(value) }),
+                                  submit:nextTask == nil ? nil : saveAndContinue,cancel:nextTask == nil ? nil : cancel)
+                        .frame(height:105).background(Color.white.opacity(0.055),in:RoundedRectangle(cornerRadius:8))
+                    Text(failed ? "השמירה לא הצליחה. אפשר לנסות שוב.":"השינוי מופיע מיד בלוח וממתין לסנכרון.")
+                        .boardFont(BoardText.caption).foregroundStyle(failed ? Color.red:BoardPalette.secondaryText).fixedSize(horizontal:false,vertical:true)
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            RTLTextEditor(text:Binding(get:{text},set:{ value in text=value;draftChanged(value) }),
-                          submit:nextTask == nil ? nil : saveAndContinue,cancel:nextTask == nil ? nil : cancel)
-                .frame(height:105).background(Color.white.opacity(0.055),in:RoundedRectangle(cornerRadius:8))
-            Text(failed ? "השמירה לא הצליחה. אפשר לנסות שוב.":"נשמר מיד בלוח. dot תקבל את העדכון בסנכרון הבא כשהמק זמין.")
-                .font(.system(size:10)).foregroundStyle(failed ? Color.red:Color.secondary).fixedSize(horizontal:false,vertical:true)
             HStack { Button(restored ? "מחיקת טיוטה":"ביטול",action:cancel); Spacer(); Button("שמירה") { failed = !save(text) }.buttonStyle(.borderedProminent).disabled(text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) }
+                .boardFont(NSFont.systemFontSize)
         }.padding(16).frame(width:340).environment(\.layoutDirection,.rightToLeft).multilineTextAlignment(.leading).preferredColorScheme(.dark)
+            .environment(\.boardTextSize, layout.model.boardTextSize)
+            .foregroundStyle(BoardPalette.text, BoardPalette.secondaryText)
     }
     private func saveAndContinue() {
-        if draft.isNew && text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { cancel();return }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if draft.isNew { cancel() }
+            else { failed = deleteCleared?() != true }
+            return
+        }
         failed = !save(text)
         if !failed { nextTask?() }
     }
@@ -726,10 +931,10 @@ struct EditableRows:View {
     @Environment(\.boardScale) var scale
     var body:some View {
         VStack(alignment:.leading,spacing:5*scale) {
-            Text(rtl(title)).boardFont(9,weight:.medium).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
+            Text(rtl(title)).boardFont(BoardText.caption,weight:.medium).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
             ForEach(lines) { line in
                 HStack(alignment:.top,spacing:5*scale) {
-                    Image(systemName:next ? "arrow.left":"circle.fill").boardFont(next ? 7:3,weight:.medium).foregroundStyle(next ? mint:Color.secondary).frame(width:7*scale,height:13*scale)
+                    Image(systemName:next ? "arrow.left":"circle.fill").boardIconFont(next ? 7:3,weight:.medium).foregroundStyle(next ? boardAccent:Color.secondary).frame(width:7*scale,height:13*scale)
                     InlineEditableText(text:line.row.text,pending:line.pending,conflict:line.conflict,columnID:columnID,context:context(line.row))
                 }.contextMenu { if let url=safeURL(line.row.url) { Link("פתיחת המקור",destination:url) } }
             }

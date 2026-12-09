@@ -1,5 +1,30 @@
 # Notion sync for Batsad
 
+## Local connection settings
+
+Save your own target references in `~/dot-progress/sync-sources.json`. This file is local to each installation. The bridge validates these references before preparing any work. The connected Pages and Notion tools manage their own authorization.
+
+```json
+{
+  "schemaVersion": 1,
+  "page": {"pageID": "page_<your page ID>", "blockID": "<your task-table block UUID>"},
+  "tasks": {
+    "database": "https://app.notion.com/p/<your task database UUID>",
+    "dataSource": "collection://<your task data source UUID>",
+    "view": "view://<your task view UUID>"
+  },
+  "assets": {
+    "database": "https://app.notion.com/p/<your asset database UUID>",
+    "dataSource": "collection://<your asset data source UUID>",
+    "view": "view://<your asset view UUID>"
+  }
+}
+```
+
+Use the complete Page identifier with its `page_` prefix. Keep API credentials in the connector that uses them. The app can display the synthetic demo from `initial-snapshot.json` before the bridges are configured.
+
+## Existing sync workflow
+
 The hourly Notion worker runs this bridge when the Mac is connected. The Tasks Page remains the source for task content. Widget edits reach it through the existing 15-minute `PAGE_SYNC.md` workflow, then the Notion worker mirrors the verified rows to the user's private database. Its managed fields are title, list, completion state, parent path and ID, source order, and task link. The user's Notion page content and unrelated records are independent. Previously completed or removed tasks keep their Notion pages. The widget's pinning, view order and drafts are local presentation and edit state.
 
 The existing ״כל הנכסים״ view supplies asset records. Double-click a name to open the inline editor or use the add button for a new asset. The editor queues only changed fields and retains unsaved drafts locally. The title line shows the synced name followed by the formatted price. The computed creation date is read-only. A widget drop between ״למכירה״ and ״להשכרה״ queues the exact value of ״סוג עסקה״. An explicit archive request sets ״סטטוס״ to ״ארכיון״ and hides the asset in the widget.

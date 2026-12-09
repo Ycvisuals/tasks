@@ -16,14 +16,15 @@ from urllib.parse import urlsplit
 
 import page_sync
 import publish
+import sync_sources
 
 
-TASK_DATABASE = 'https://app.notion.com/p/42da40b0f10b819db78eccecc7d71622'
-TASK_SOURCE = 'collection://42da40b0-f10b-81e9-a499-000bd3152749'
-TASK_VIEW = 'view://42da40b0-f10b-81b5-9d15-000c5a1f65a4'
-ASSET_DATABASE = 'https://app.notion.com/p/d357c519900548509bb888d109e794b6'
-ASSET_SOURCE = 'collection://c2e1386f-df3d-428c-b032-0fadb813fca8'
-ASSET_VIEW = 'view://dd92a478-6f6b-4d52-aeff-34437aa840be'
+TASK_DATABASE = 'https://app.notion.com/p/00000000-0000-4000-8000-000000000003'
+TASK_SOURCE = 'collection://00000000-0000-4000-8000-000000000004'
+TASK_VIEW = 'view://00000000-0000-4000-8000-000000000005'
+ASSET_DATABASE = 'https://app.notion.com/p/00000000-0000-4000-8000-000000000006'
+ASSET_SOURCE = 'collection://00000000-0000-4000-8000-000000000007'
+ASSET_VIEW = 'view://00000000-0000-4000-8000-000000000008'
 
 ROW_ID = 'מזהה dot'
 TITLE = 'משימה'
@@ -589,6 +590,19 @@ def sync_tasks(root, payload, verify):
     return info
 
 
+def configure(root, command):
+    global TASK_DATABASE, TASK_SOURCE, TASK_VIEW
+    global ASSET_DATABASE, ASSET_SOURCE, ASSET_VIEW
+    settings = sync_sources.load(root)
+    task_command = command.startswith('tasks-')
+    if command == 'config' or task_command:
+        TASK_DATABASE, TASK_SOURCE, TASK_VIEW = sync_sources.notion(settings, 'tasks')
+    if not task_command:
+        ASSET_DATABASE, ASSET_SOURCE, ASSET_VIEW = sync_sources.notion(settings, 'assets')
+    if task_command:
+        page_sync.PAGE_ID, page_sync.BLOCK_ID = sync_sources.page(settings)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=pathlib.Path, default=publish.ROOT)
@@ -601,6 +615,7 @@ def main():
     parser.add_argument('--destination-id')
     args = parser.parse_args()
     try:
+        configure(args.root, args.command)
         if args.command == 'config':
             result = {'tasks': {'database': TASK_DATABASE, 'dataSource': TASK_SOURCE,
                                 'view': TASK_VIEW, 'properties': TASK_FIELDS},

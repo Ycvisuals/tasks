@@ -11,7 +11,7 @@ bash scripts/build.sh
 codesign --verify --strict "build/Batsad.app"
 ```
 
-המועמדת היא Batsad ‏0.9.10, בנייה 48, עם מזהה האפליקציה הרגיל `local.dot.progress`. דגל הבדיקה מריץ את טעינת הלוח והטיימר המתוזמן על תמונת מצב זמנית עם מזהים מלאכותיים. הוא בודק קליטה אחרי אובדן מיקוד, אחרי סיום עריכה ואחרי סגירת טיוטה. הבדיקה כוללת את סדר הרשימות לפי מזהי המקור, התנגשות ושמירה מקומית אחרי טעינה מחדש.
+המועמדת היא Batsad ‏0.9.26, בנייה 64, עם מזהה האפליקציה הרגיל `local.dot.progress`. דגל הבדיקה מריץ את טעינת הלוח והטיימר המתוזמן על תמונת מצב זמנית עם מזהים מלאכותיים. הוא בודק קליטה אחרי אובדן מיקוד, אחרי סיום עריכה ואחרי סגירת טיוטה. הבדיקה כוללת את סדר הרשימות לפי מזהי המקור, התנגשות ושמירה מקומית אחרי טעינה מחדש.
 
 הארכיון מכיל את `Batsad.app`, סקריפט ההעדפות, `publish.py` ובדיקות המחבר. הריצו את הפקודות הבאות מתוך התיקייה שחולצה.
 
@@ -21,7 +21,7 @@ codesign --verify --strict "Batsad.app"
 "Batsad.app/Contents/MacOS/dot-progress" --task-preferences-tests
 ```
 
-תזמנו את החלפת האפליקציה למועד שבו העורכים והטיוטות סגורים. אחרי הפתיחה אמתו את גרסה 0.9.10 ובנייה 48 ב־`interaction-receipt.json` בתיקיית הנתונים של האפליקציה.
+תזמנו את החלפת האפליקציה למועד שבו העורכים והטיוטות סגורים. אחרי הפתיחה אמתו את גרסה 0.9.26 ובנייה 64 ב־`interaction-receipt.json` בתיקיית הנתונים של האפליקציה.
 
 ## הכנה לחיבור
 
@@ -33,8 +33,8 @@ codesign --verify --strict "Batsad.app"
 {
   "schemaVersion": 1,
   "streamID": "<shared UUID>",
-  "dataSource": "collection://42ea40b0-f10b-816c-bd27-000bd9c46567",
-  "view": "view://42ea40b0-f10b-810d-b913-000c0feddc82",
+  "dataSource": "collection://<your data source UUID>",
+  "view": "view://<your view UUID>",
   "pageID": "<status.json taskPage.pageID>",
   "blockID": "<status.json taskPage.blockID>"
 }

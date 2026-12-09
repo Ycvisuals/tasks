@@ -7,8 +7,10 @@ import argparse, copy, hashlib, html, json, pathlib, re, uuid
 from html.parser import HTMLParser
 import publish
 import edits
-PAGE_ID='page_3d95d0e6a70c819198212ddbfd07e539'
-BLOCK_ID='80cb6567-8e16-4302-a27c-330ac22c409a'
+import sync_sources
+
+PAGE_ID='page_00000000000040008000000000000001'
+BLOCK_ID='00000000-0000-4000-8000-000000000002'
 STATE='page-sync-state.json'
 JOURNAL='page-sync-transaction.json'
 LINE_BREAK=re.compile(r'<br\s*/?>',re.IGNORECASE)
@@ -74,8 +76,9 @@ def cells(line,offset):
     bars=[m.start() for m in re.finditer(r'(?<!\\)\|',line)]
     result=[]
     for a,b in zip(bars,bars[1:]):
-        chunk=line[a+1:b]; left=len(chunk)-len(chunk.lstrip()); right=len(chunk.rstrip())
-        result.append({'start':offset+a+1+left,'end':offset+a+1+right,'raw':chunk[left:right]})
+        chunk=line[a+1:b]; left=len(chunk)-len(chunk.lstrip()); right=max(left,len(chunk.rstrip()))
+        result.append({'start':offset+a+1+left,'end':offset+a+1+right,'raw':chunk[left:right],
+                       'bars':(a,b)})
     return result
 
 def parse_table(markdown,previous=None,trust_positions=False):
@@ -83,7 +86,10 @@ def parse_table(markdown,previous=None,trust_positions=False):
     if len(lines)!=3: raise ValueError('only the observed single-body-row table is supported; preserve unsupported content')
     headers=cells(lines[0],0); body=cells(lines[2],len(lines[0])+len(lines[1])+2)
     separators=cells(lines[1],len(lines[0])+1)
-    if len(headers)!=4 or len(body)!=4 or len(separators)!=4 or not all(re.fullmatch(':?-+:?',c['raw'].replace(' ','')) for c in separators): raise ValueError('expected exactly four task-list cells')
+    if not 1<=len(headers)<=12 or len(body)!=len(headers) or len(separators)!=len(headers):
+        raise ValueError('expected matching rows with one to twelve task-list cells')
+    if not all(re.fullmatch(':?-+:?',c['raw'].replace(' ','')) for c in separators):
+        raise ValueError('unsupported table separator')
     old=(previous or {}).get('lists',[]); lists=[]; used=set()
     for index,(header,cell) in enumerate(zip(headers,body)):
         title=plain(header['raw']); text_value(title,120)
@@ -115,6 +121,12 @@ def parse_table(markdown,previous=None,trust_positions=False):
             container=node['parent']
             if container and container['tag'] in ('ul','ol'):
                 row['siblingInsert']=node['end']
+                if len(children)==1 and children[0]['tag']==container['tag']:
+                    nested=children[0]
+                    gaps=[markdown[node['innerStart']:p['start']],markdown[p['end']:nested['start']],
+                          markdown[nested['end']:node['innerEnd']]]
+                    if p['end']<=nested['start'] and not any(gap.strip() for gap in gaps):
+                        row['promotionSpan']=[nested['innerStart'],nested['innerEnd']]
             if container and container['tag'] in ('ul','ol') and not any(n is not node and n['parent'] is container for n in frag.nodes):
                 if not markdown[container['innerStart']:node['start']].strip() and not markdown[node['end']:container['innerEnd']].strip():
                     row['deleteSpan']=[container['start'],container['end']]
@@ -139,6 +151,38 @@ def public_lists(model):
 
 def key(edit): return (edit.get('target'),edit.get('listID'),edit.get('rowID') if edit.get('target')=='pageTask' else None)
 def patch(raw,span,replacement): return raw[:span[0]]+replacement+raw[span[1]:]
+
+def change_list(raw,model,source_hash,e,column):
+    op=e['operation']
+    expected=public_lists(model)
+    ending='\n' if raw.endswith('\n') else ''
+    lines=raw.removesuffix('\n').split('\n')
+    if op=='add':
+        if column and column['title']==e['text']:
+            return raw,model,None
+        if column or len(expected)>=12:
+            return raw,model,'Task list ID already exists or the table has twelve lists.'
+        if any(c['title'].casefold()==e['text'].casefold() for c in expected):
+            return raw,model,'A list with that name already exists.'
+        expected.append({'id':e['listID'],'title':e['text'],'items':[]})
+        new_lines=[line+' '+value+' |' for line,value in zip(lines,[escape(e['text']),'-','<p></p>'])]
+    else:
+        if column is None:
+            return raw,model,'The original list no longer maps unambiguously.'
+        if (source_hash!=e['basePageHash'] or column['title']!=e['baseText'] or len(expected)<=1
+                or column['items'] or not re.fullmatch(r'(?:<p>\s*(?:<br\s*/?>)?\s*</p>\s*)*',column['cellRaw'],re.I)):
+            return raw,model,'The list changed, contains content, or is the last list.'
+        index=model['lists'].index(column)
+        expected.pop(index)
+        new_lines=[]
+        for line in lines:
+            left,right=cells(line,0)[index]['bars']
+            new_lines.append(line[:left+1]+line[right+1:])
+    intended='\n'.join(new_lines)+ending
+    validated=parse_table(intended,{'lists':expected},trust_positions=True)
+    if public_lists(validated)!=expected:
+        raise ValueError('task-list change altered existing identities or content')
+    return intended,validated,None
 
 def move_references(edit):
     move=edit.get('move',{})
@@ -230,6 +274,10 @@ def plan(source,previous,selected,cancelled=(),restore=None):
         if e['id'] in cancelled:
             status='applied'; note='Deletion cancelled before a Page write.'
         elif target in failed: note='An earlier edit to this target conflicted.'
+        elif e['target']=='pageList' and e['operation'] in ('add','delete'):
+            raw,model,reason=change_list(raw,model,source['hash'],e,column)
+            status='applied' if reason is None else 'conflict'
+            note=reason or 'Updated the task lists; other cells were preserved.'
         elif column:
             op=e['operation']
             if e['target']=='pageList':
@@ -249,15 +297,16 @@ def plan(source,previous,selected,cancelled=(),restore=None):
                 if row: note='Row ID already exists; reconcile the original transaction.'
                 elif len(column['items'])>=100: note='List already contains 100 rows.'
                 else:
-                    parent_id=e.get('parentID'); after_id=e.get('afterID')
+                    parent_id=e.get('parentID'); after_id=e.get('afterID'); before_id=e.get('beforeID')
                     parent=next((r for r in column['items'] if r['id']==parent_id),None) if parent_id else None
-                    anchor=next((r for r in column['items'] if r['id']==after_id),None) if after_id else None
-                    if after_id and not (anchor and anchor.get('parentID')==parent_id and 'siblingInsert' in anchor):
-                        note='Previous sibling moved or is unavailable; task kept locally.'
-                    elif not after_id and parent_id and not (parent and parent.get('childInsert')):
+                    anchor_id=after_id or before_id
+                    anchor=next((r for r in column['items'] if r['id']==anchor_id),None) if anchor_id else None
+                    if anchor_id and not (anchor and anchor.get('parentID')==parent_id and 'siblingInsert' in anchor):
+                        note='The insertion anchor moved or is unavailable; task kept locally.'
+                    elif not anchor_id and parent_id and not (parent and parent.get('childInsert')):
                         note='Parent task missing or its sublist cannot be extended safely.'
                     else:
-                        if anchor: where,needs_list=anchor['siblingInsert'],False
+                        if anchor: where,needs_list=(anchor['startTagSpan'][0] if before_id else anchor['siblingInsert']),False
                         elif parent: where,needs_list=parent['childInsert']
                         else: where,needs_list=column['cellSpan'][1],True
                         span=[where,where]
@@ -268,15 +317,24 @@ def plan(source,previous,selected,cancelled=(),restore=None):
                 if source['hash']!=e['basePageHash']: note='The Page changed; confirm deletion again after sync.'
                 elif not row['checkable'] or row['text']!=e['baseText'] or row['completed']!=e['baseCompleted']:
                     note='The original task changed; nothing deleted.'
-                elif any(child.get('parentID')==row['id'] for child in column['items']):
-                    note='Task has subtasks; nothing deleted.'
                 else:
-                    span=row['deleteSpan']; replacement=''
-                    relative=[v-column['cellSpan'][0] for v in span]
-                    if 0<=relative[0]<relative[1]<=len(column['cellRaw']):
-                        deleted[e['id']]={'cellHash':digest(patch(column['cellRaw'],relative,'')),
-                                          'offset':relative[0],'fragment':raw[span[0]:span[1]],
-                                          'parentID':row.get('parentID'),'url':row.get('url')}
+                    children=[child['id'] for child in column['items'] if child.get('parentID')==row['id']]
+                    requested=e.get('promotedChildIDs') or []
+                    if children!=requested or (children and not row.get('promotionSpan')) or any(
+                            (e['target'],e['listID'],child) in failed for child in children):
+                        note='The subtasks cannot be preserved at their current positions; nothing deleted.'
+                    else:
+                        if children:
+                            span=[row['startTagSpan'][0],row['siblingInsert']]
+                            begin,end=row['promotionSpan']
+                            replacement=raw[begin:end]
+                        else:
+                            span=row['deleteSpan']; replacement=''
+                        relative=[v-column['cellSpan'][0] for v in span]
+                        if 0<=relative[0]<relative[1]<=len(column['cellRaw']):
+                            deleted[e['id']]={'cellHash':digest(patch(column['cellRaw'],relative,replacement)),
+                                              'offset':relative[0],'fragment':raw[span[0]:span[1]],
+                                              'replacementLength':len(replacement),'parentID':row.get('parentID'),'url':row.get('url')}
             elif op=='undoDelete':
                 previous_delete=restoration.get(e['id'])
                 if not previous_delete: note='The verified fragment for this deletion is unavailable.'
@@ -285,10 +343,11 @@ def plan(source,previous,selected,cancelled=(),restore=None):
                     note='This list changed after deletion; the original position cannot be verified.'
                 else:
                     offset=previous_delete['offset']
-                    if type(offset) is not int or not 0<=offset<=len(column['cellRaw']):
+                    length=previous_delete.get('replacementLength',0)
+                    if type(offset) is not int or type(length) is not int or not 0<=offset<=offset+length<=len(column['cellRaw']):
                         raise ValueError('invalid restoration offset')
                     where=column['cellSpan'][0]+offset
-                    span=[where,where]; replacement=previous_delete['fragment']; new_row=e['rowID']
+                    span=[where,where+length]; replacement=previous_delete['fragment']; new_row=e['rowID']
                     expected_parent=previous_delete['parentID']
             elif row and op=='replace':
                 if row['text']==e['text']: status='applied'; note='Text already matches.'
@@ -328,6 +387,10 @@ def plan(source,previous,selected,cancelled=(),restore=None):
                 slot=sum(r['startTagSpan'][0]<span[0] for r in column['items'])
                 column['items'].insert(slot,{'id':new_row})
             model=parse_table(raw,model,trust_positions=True)
+            if e['operation']=='delete' and e.get('promotedChildIDs'):
+                promoted=[r for r in model['lists'][index]['items'] if r['id'] in e['promotedChildIDs']]
+                if [r['id'] for r in promoted]!=e['promotedChildIDs'] or any(r.get('parentID')!=row.get('parentID') for r in promoted):
+                    raise ValueError('task deletion changed the identities or parents of preserved tasks')
             if new_row:
                 inserted=model['lists'][index]['items'][slot]
                 if inserted.get('parentID')!=expected_parent:
@@ -335,6 +398,10 @@ def plan(source,previous,selected,cancelled=(),restore=None):
                 if e['operation']=='undoDelete' and not (inserted['checkable'] and inserted['text']==e['baseText']
                     and inserted['completed']==e['baseCompleted'] and inserted.get('url')==previous_delete.get('url')):
                     raise ValueError('restored task does not match the verified deletion')
+                if e['operation']=='undoDelete':
+                    children=[r['id'] for r in model['lists'][index]['items'] if r.get('parentID')==new_row]
+                    if children!=(e.get('promotedChildIDs') or []):
+                        raise ValueError('restored subtasks do not match the verified deletion')
             status='applied'; note='Merged against current canonical Page.'
         if status=='conflict': failed.add(target)
         results.append({'editID':e['id'],'status':status,'note':note})
@@ -369,14 +436,20 @@ def prepare(page_read,edit_ids,expected,root=publish.ROOT):
             if e.get('target') not in ('pageTask','pageList'): raise ValueError('non-Page edit: use edits.py apply')
             if e['baseSnapshotRevision']>expected: raise ValueError('edit refers to future snapshot')
             if e['operation']!='setCompleted': text_value(e['text'],120 if e['target']=='pageList' else 2000,multiline=e['target']=='pageTask')
-            prerequisite={(e['target'],e['listID'],e[field]) for field in ('parentID','afterID') if e.get(field)}
+            prerequisite={(e['target'],e['listID'],e[field]) for field in ('parentID','afterID','beforeID') if e.get(field)}
+            prerequisite.update((e['target'],e['listID'],child) for child in e.get('promotedChildIDs') or [])
             prerequisite.add(key(e))
-            related={value for value in (e.get('rowID'),e.get('parentID'),e.get('afterID')) if value}
+            related={value for value in (e.get('rowID'),e.get('parentID'),e.get('afterID'),e.get('beforeID')) if value}
+            related.update(e.get('promotedChildIDs') or [])
             places=move_references(e)
+            referenced_lists={e['listID'],(e.get('move') or {}).get('destinationListID')}
             for prior in outbox:
                 if prior['sequence']>=e['sequence'] or prior['id'] in done or prior['id'] in requested:
                     continue
                 if (key(prior) in prerequisite
+                        or prior.get('target')=='pageList' and prior['operation']=='add' and prior['listID'] in referenced_lists
+                        or e['target']=='pageList' and e['operation']=='delete'
+                           and (prior.get('listID')==e['listID'] or (prior.get('move') or {}).get('destinationListID')==e['listID'])
                         or prior.get('target')=='pageTask' and prior['rowID'] in places
                         or prior['operation']=='move' and set(prior['move']['branchIDs']).intersection(related | places)):
                     raise ValueError('include all pending target predecessors')
@@ -507,6 +580,8 @@ if __name__=='__main__':
     sub.add_parser('status')
     args=parser.parse_args()
     try:
+        if args.command != 'status':
+            PAGE_ID, BLOCK_ID = sync_sources.page(sync_sources.load(args.root))
         if args.command in ('prepare','import'): result=prepare(load(args.page_read),args.edit_id if args.command=='prepare' else [],args.expected_revision,args.root)
         elif args.command=='verify-commit': result=verify_commit(load(args.page_read),args.root)
         elif args.command=='finalize': result=finalize(args.expected_revision,args.root)

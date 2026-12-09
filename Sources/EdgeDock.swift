@@ -3,26 +3,41 @@ import ApplicationServices
 import SwiftUI
 
 struct EdgeGeometry {
-    static let stripWidth:CGFloat=24
-    static func frames(visible:CGRect,expandedWidth:CGFloat?)->(dock:CGRect,left:CGRect)? {
-        guard visible.width.isFinite,visible.height.isFinite,visible.minX.isFinite,visible.minY.isFinite,visible.width>=284,visible.height>=60 else { return nil }
-        let allowed=max(stripWidth,visible.width-260)
-        let width=expandedWidth.map { min(max($0.isFinite ? $0:355,260), min(560,allowed)) } ?? stripWidth
-        let left=CGRect(x:visible.minX,y:visible.minY,width:visible.width-width,height:visible.height)
-        return (CGRect(x:left.maxX,y:visible.minY,width:width,height:visible.height),left)
+    static let buttonSize = CGSize(width: 30, height: 46)
+
+    static func frames(visible: CGRect, expandedWidth: CGFloat?) -> (dock: CGRect, left: CGRect)? {
+        guard visible.width.isFinite, visible.height.isFinite, visible.minX.isFinite, visible.minY.isFinite,
+              visible.width >= 284, visible.height >= 60 else { return nil }
+        guard let expandedWidth else {
+            let button = CGRect(x: visible.maxX - buttonSize.width, y: visible.midY - buttonSize.height / 2,
+                                width: buttonSize.width, height: buttonSize.height)
+            return (button, visible)
+        }
+        let width = min(max(expandedWidth.isFinite ? expandedWidth : 355, 260), min(560, visible.width - 260))
+        let left = CGRect(x: visible.minX, y: visible.minY, width: visible.width - width, height: visible.height)
+        return (CGRect(x: left.maxX, y: visible.minY, width: width, height: visible.height), left)
     }
+
     static func axRect(_ rect:CGRect,primaryTop:CGFloat)->CGRect {
         CGRect(x:rect.minX,y:primaryTop-rect.maxY,width:rect.width,height:rect.height)
     }
-    static let animationDuration: TimeInterval = 0.18
+    static let animationDuration: TimeInterval = 0.24
+
+    static func eased(_ progress: CGFloat) -> CGFloat {
+        let t = min(1, max(0, progress))
+        return t * t * (3 - 2 * t)
+    }
 
     static func interpolate(_ start: CGRect, _ end: CGRect, progress: Double) -> CGRect {
-        let t = CGFloat(min(1, max(0, progress)))
-        let eased = t * t * (3 - 2 * t)
+        let eased = eased(CGFloat(progress))
         return CGRect(x: start.minX + (end.minX - start.minX) * eased,
                       y: start.minY + (end.minY - start.minY) * eased,
                       width: start.width + (end.width - start.width) * eased,
                       height: start.height + (end.height - start.height) * eased)
+    }
+
+    static func slideFrame(in bounds: CGRect, hiddenFraction: CGFloat) -> CGRect {
+        bounds.offsetBy(dx: bounds.width * min(1, max(0, hiddenFraction)), dy: 0)
     }
 
     static func applyFrame(_ target: CGRect, from original: CGRect,
@@ -34,19 +49,83 @@ struct EdgeGeometry {
         return move(target.origin)
     }
 }
+
+@MainActor
+final class DockTransition: ObservableObject {
+    let panel: NSPanel
+    let snapshot: NSImage?
+    @Published var collapse: CGFloat
+    @Published var reverseOpens: Bool
+
+    init(frame: CGRect, snapshot: NSImage?, collapse: CGFloat, reverseOpens: Bool) {
+        self.snapshot = snapshot
+        self.collapse = collapse
+        self.reverseOpens = reverseOpens
+        panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.hasShadow = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+    }
+
+    func dismiss() {
+        panel.orderOut(nil)
+        panel.contentView = nil
+    }
+}
+
+struct DockSlideView: View {
+    @ObservedObject var transition: DockTransition
+    @ObservedObject var countdown: CountdownStore
+    let reverse: () -> Void
+
+    var body: some View {
+        GeometryReader { viewport in
+            let frame = EdgeGeometry.slideFrame(in: CGRect(origin: .zero, size: viewport.size),
+                                                hiddenFraction: transition.collapse)
+            ZStack {
+                BoardMaterial()
+                if let snapshot = transition.snapshot {
+                    Image(nsImage: snapshot).resizable()
+                }
+            }
+            .frame(width: frame.width, height: frame.height)
+            .clipShape(RoundedRectangle(cornerRadius: BoardPalette.cornerRadius))
+            .offset(x: frame.minX)
+        }
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+            .overlay(alignment: .trailing) {
+                EdgeArrowButton(timer: countdown, opens: transition.reverseOpens, action: reverse)
+            }.environment(\.layoutDirection, .leftToRight)
+            .ignoresSafeArea()
+    }
+}
+
 func runDockTests() {
     let screen=CGRect(x:-1500,y:28,width:1470,height:920)
     let collapsed=EdgeGeometry.frames(visible:screen,expandedWidth:nil)!
     let expanded=EdgeGeometry.frames(visible:screen,expandedWidth:355)!
-    precondition(collapsed.dock.width==24 && expanded.dock.width==355)
+    precondition(collapsed.dock.size == CGSize(width: 30, height: 46))
+    precondition(collapsed.dock.maxX == screen.maxX && collapsed.dock.midY == screen.midY)
+    precondition(collapsed.left == screen && expanded.dock.width == 355)
     let midway = EdgeGeometry.interpolate(expanded.dock, collapsed.dock, progress: 0.5)
     precondition(abs(midway.maxX - expanded.dock.maxX) < 0.001)
     precondition(EdgeGeometry.interpolate(midway, expanded.dock, progress: 0) == midway)
     precondition(EdgeGeometry.interpolate(midway, expanded.dock, progress: 1) == expanded.dock)
-    for f in [collapsed,expanded] {
-        precondition(f.dock.maxX==screen.maxX && f.left.maxX==f.dock.minX)
-        precondition(f.left.width+f.dock.width==screen.width && f.dock.height==screen.height)
-    }
+    precondition(expanded.dock.maxX == screen.maxX && expanded.left.maxX == expanded.dock.minX)
+    precondition(expanded.left.width + expanded.dock.width == screen.width && expanded.dock.height == screen.height)
+    let viewport = CGRect(origin: .zero, size: expanded.dock.size)
+    let sliding = EdgeGeometry.slideFrame(in: viewport, hiddenFraction: 0.5)
+    let hidden = EdgeGeometry.slideFrame(in: viewport, hiddenFraction: 1)
+    precondition(EdgeGeometry.slideFrame(in: viewport, hiddenFraction: 0) == viewport)
+    precondition(sliding.size == viewport.size && sliding.minY == viewport.minY)
+    precondition(sliding.intersection(viewport).width == viewport.width / 2)
+    precondition(hidden.size == viewport.size && hidden.minX == viewport.maxX)
     precondition(EdgeGeometry.axRect(CGRect(x:0,y:0,width:400,height:900),primaryTop:930).minY==30)
     precondition(EdgeGeometry.frames(visible:CGRect(x:0,y:0,width:180,height:900),expandedWidth:355)==nil)
     var main = CGRect(x: screen.minX + 440, y: screen.minY + 20, width: 700, height: 600)
@@ -62,26 +141,109 @@ func runDockTests() {
     precondition(fit(expanded.left) && main == expanded.left)
     main = screen
     precondition(fit(expanded.left) && main == expanded.left)
-    print("PASS dock geometry: window growth and shrink round trip, exact adjacency, display coordinates and invalid display guard")
+    print("PASS dock geometry: horizontal slide, exact adjacency, display coordinates and invalid display guard")
 }
 
-struct EdgeTab: View {
-    @ObservedObject var timer:CountdownStore
-    let open:()->Void
-    @State private var hover=false
-    var body:some View {
-        Button(action:open) {
-            ZStack {
-                RoundedRectangle(cornerRadius:9).fill(Color(red:0.075,green:0.09,blue:0.11).opacity(0.94))
-                RoundedRectangle(cornerRadius:9).strokeBorder(Color.white.opacity(hover ? 0.18:0.08),lineWidth:1)
-                Capsule().fill((timer.state.finished ? Color.orange:mint).opacity(hover ? 0:0.7)).frame(width:3,height:timer.indicate ? 58:40)
-                Image(systemName:"chevron.left").font(.system(size:13,weight:.semibold))
-                    .foregroundStyle(mint).opacity(hover ? 1:0)
-            }.contentShape(Rectangle())
-        }.buttonStyle(.plain).padding(.vertical,2).padding(.leading,1)
-         .onHover { hover=$0 }
-         .help("לחיצה להרחבת הלוח").accessibilityLabel(timer.state.finished ? "הטיימר הסתיים. הרחבת לוח המשימות":"הרחבת לוח המשימות")
+struct EdgeArrowButton: View {
+    @ObservedObject var timer: CountdownStore
+    let opens: Bool
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let label = opens ? "פתיחת הווידג׳ט" : "קיפול הווידג׳ט"
+        let finished = opens && timer.state.finished
+        Button(action: action) {
+            Image(systemName: opens ? "chevron.left" : "chevron.right")
+                .flipsForRightToLeftLayoutDirection(false)
+                .font(.system(size: 13, weight: .semibold))
+                .scaleEffect(x: 1, y: 1.18)
+                .foregroundStyle(boardAccent)
+                .frame(width: EdgeGeometry.buttonSize.width, height: EdgeGeometry.buttonSize.height)
+                .background {
+                    BoardMaterial(material: .popover)
+                        .overlay(Color(nsColor: .labelColor).opacity(hovered ? 0.10 : 0))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(BoardPalette.border, lineWidth: 0.5)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(finished ? "הטיימר הסתיים. " + label : label)
+        .help(label)
     }
+}
+
+// Observe the physical right edge of the board independently of its RTL layout.
+struct DockEdgeHover: NSViewRepresentable {
+    let changed: (Bool) -> Void
+
+    final class Probe: NSView {
+        var changed: (Bool) -> Void = { _ in }
+        private var visible = false
+        private var tracking: NSTrackingArea?
+        private var inputMonitor: Any?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard let window else { return }
+            inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown]) { [weak self, weak window] event in
+                if let self, let window, event.window === window {
+                    self.track(event)
+                }
+                return event
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let tracking { removeTrackingArea(tracking) }
+            let tracking = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited, .mouseMoved],
+                                          owner: self, userInfo: nil)
+            self.tracking = tracking
+            addTrackingArea(tracking)
+        }
+
+        override func mouseEntered(with event: NSEvent) { track(event) }
+        override func mouseMoved(with event: NSEvent) { track(event) }
+        override func mouseExited(with event: NSEvent) { setVisible(false) }
+
+        private func track(_ event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            let width = visible ? EdgeGeometry.buttonSize.width : 12
+            let over = bounds.contains(point) && point.x >= bounds.maxX - width
+            setVisible(over)
+        }
+
+        private func setVisible(_ next: Bool) {
+            guard visible != next else { return }
+            visible = next
+            changed(next)
+        }
+
+        func stop() {
+            if let inputMonitor {
+                NSEvent.removeMonitor(inputMonitor)
+                self.inputMonitor = nil
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe {
+        let view = Probe()
+        view.changed = changed
+        return view
+    }
+
+    func updateNSView(_ view: Probe, context: Context) { view.changed = changed }
+    static func dismantleNSView(_ view: Probe, coordinator: ()) { view.stop() }
 }
 
 /// The AX worker checks cancellation between writes to the selected window.

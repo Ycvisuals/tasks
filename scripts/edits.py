@@ -36,9 +36,10 @@ def read_outbox(root):
             if target=='pageTask': required+=('rowID',)
             for name in required:
                 if not isinstance(e.get(name),str) or not e[name].strip(): raise ValueError('missing '+name)
-            if target in ('pageList','columnTitle') and op!='rename': raise ValueError('title edit requires rename')
+            if target=='columnTitle' and op!='rename': raise ValueError('column title edit requires rename')
+            if target=='pageList' and op not in ('rename','add','delete'): raise ValueError('invalid task list operation')
             if target=='pageTask' and op not in ('replace','add','setCompleted','makeCheckable','delete','undoDelete','move'): raise ValueError('invalid task operation')
-            if op in ('delete','undoDelete') and type(e.get('baseCompleted')) is not bool: raise ValueError('delete/undo requires original completion')
+            if target=='pageTask' and op in ('delete','undoDelete') and type(e.get('baseCompleted')) is not bool: raise ValueError('delete/undo requires original completion')
             if op=='setCompleted':
                 if type(e.get('completed')) is not bool or type(e.get('baseCompleted')) is not bool: raise ValueError('checkbox values must be booleans')
             else:
@@ -46,9 +47,11 @@ def read_outbox(root):
                 if op!='add' and not isinstance(e.get('baseText'),str): raise ValueError('baseText required')
                 if op=='add':
                     if e.get('baseText') is not None: raise ValueError('add requires null baseText')
-                    try: uuid.UUID(e['rowID'])
-                    except (ValueError,TypeError,AttributeError): raise ValueError('new row requires UUID')
-            for reference in ('parentID','afterID'):
+                    try: uuid.UUID(e['listID'] if target=='pageList' else e['rowID'])
+                    except (ValueError,TypeError,AttributeError): raise ValueError('addition requires UUID')
+            if e.get('afterID') is not None and e.get('beforeID') is not None:
+                raise ValueError('choose one task insertion anchor')
+            for reference in ('parentID','afterID','beforeID'):
                 if e.get(reference) is None: continue
                 if target!='pageTask' or op!='add' or e[reference]==e['rowID']: raise ValueError('invalid placement for new task')
                 try: uuid.UUID(e[reference])
@@ -73,6 +76,15 @@ def read_outbox(root):
                     raise ValueError('invalid task move placement')
             elif e.get('move') is not None:
                 raise ValueError('unexpected task move placement')
+            if e.get('promotedChildIDs') is not None:
+                children=e['promotedChildIDs']
+                if (target!='pageTask' or op not in ('delete','undoDelete') or not isinstance(children,list)
+                        or not 1<=len(children)<=99 or not all(isinstance(value,str) for value in children)
+                        or len(set(children))!=len(children) or e['rowID'] in children):
+                    raise ValueError('invalid tasks to preserve when deleting a parent')
+                try:
+                    for value in children: uuid.UUID(value)
+                except ValueError: raise ValueError('invalid child task identity')
             if target.startswith('page'):
                 value=e.get('basePageHash')
                 if not isinstance(value,str) or len(value)!=64 or any(c not in '0123456789abcdef' for c in value): raise ValueError('basePageHash required')
@@ -91,7 +103,7 @@ def read_outbox(root):
         if e.get('operation')!='undoDelete': continue
         delete_id=e.get('undoDeleteID')
         original=by_id.get(delete_id) if isinstance(delete_id,str) else None
-        fields=('target','listID','rowID','baseText','baseCompleted','basePageHash')
+        fields=('target','listID','rowID','baseText','baseCompleted','basePageHash','promotedChildIDs')
         if (not original or original['operation']!='delete' or original['sequence']>=e['sequence']
             or delete_id in reversed_deletes or any(original.get(k)!=e.get(k) for k in fields)):
             raise ValueError('undo must reference a unique earlier deletion of the same task')

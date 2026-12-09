@@ -6,7 +6,23 @@ let addTaskSibling = Notification.Name("dotProgress.addTaskSibling")
 
 struct TaskDraftPosition: Equatable {
     let parentID: String?
-    let afterID: String?
+    var afterID: String? = nil
+    var beforeID: String? = nil
+
+    func insertionIndex(in rows: [PageTask], tree: PageTaskTree) -> Int? {
+        if let beforeID {
+            return rows.firstIndex { $0.id == beforeID && $0.parentID == parentID && !$0.missingSource }
+        }
+        if let afterID {
+            guard let anchor = tree.byID[afterID], anchor.parentID == parentID, !anchor.missingSource else { return nil }
+            return tree.endOfBranch(afterID, in: rows)
+        }
+        if let parentID {
+            guard let parent = tree.byID[parentID], !parent.missingSource else { return nil }
+            return tree.endOfBranch(parentID, in: rows)
+        }
+        return rows.count
+    }
 }
 
 struct TaskAddRequest: Equatable {
@@ -25,15 +41,20 @@ enum TaskFocusID: Hashable {
     case list(String)
     case row(TaskPin)
     case pinnedRow(TaskPin)
-    case more(String)
     case completed(String)
     case search
 
     var listID: String? {
         switch self {
-        case .list(let id), .more(let id), .completed(let id): return id
+        case .list(let id), .completed(let id): return id
         case .row(let pin), .pinnedRow(let pin): return pin.listID
         case .pins, .search: return nil
+        }
+    }
+    var isCategoryHeading: Bool {
+        switch self {
+        case .list, .pins: return true
+        default: return false
         }
     }
 }
@@ -85,10 +106,9 @@ private struct TaskKeyboardTarget: ViewModifier {
                     navigation.focus.wrappedValue = .search
                     return .handled
                 }
-                .overlay {
+                .overlay(alignment: .bottomLeading) {
                     if navigation.focus.wrappedValue == id && enabled {
-                        RoundedRectangle(cornerRadius: 5).strokeBorder(mint, lineWidth: 1.5)
-                            .allowsHitTesting(false).accessibilityHidden(true)
+                        FocusMark(category: id.isCategoryHeading)
                     }
                 }
         } else if let fallback {
@@ -101,16 +121,30 @@ private struct TaskKeyboardTarget: ViewModifier {
 
 private struct BoardControlFocus: ViewModifier {
     var enabled: Bool
+    let category: Bool
     @FocusState private var focused: Bool
 
     func body(content: Content) -> some View {
         content.focusable(enabled, interactions:[.edit,.activate]).focused($focused).focusEffectDisabled()
-            .overlay {
+            .overlay(alignment: .bottomLeading) {
                 if focused {
-                    RoundedRectangle(cornerRadius: 5).strokeBorder(mint, lineWidth: 1.5)
-                        .allowsHitTesting(false).accessibilityHidden(true)
+                    FocusMark(category: category)
                 }
             }
+    }
+}
+
+private struct FocusMark: View {
+    let category: Bool
+
+    var body: some View {
+        Group {
+            if category {
+                Capsule().fill(BoardPalette.secondaryText).frame(width: 22, height: 1.5)
+            } else {
+                RoundedRectangle(cornerRadius: 5).strokeBorder(boardAccent, lineWidth: 1.5)
+            }
+        }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -118,7 +152,7 @@ extension View {
     func taskKeyboardTarget(_ id: TaskFocusID?, enabled: Bool = true, fallback: FocusState<Bool>.Binding? = nil) -> some View {
         modifier(TaskKeyboardTarget(id: id, enabled: enabled, fallback: fallback))
     }
-    func boardControlFocus(_ enabled: Bool = true) -> some View {
-        modifier(BoardControlFocus(enabled: enabled))
+    func boardControlFocus(_ enabled: Bool = true, category: Bool = false) -> some View {
+        modifier(BoardControlFocus(enabled: enabled, category: category))
     }
 }

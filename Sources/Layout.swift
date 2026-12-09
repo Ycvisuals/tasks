@@ -36,6 +36,18 @@ struct TaskPin:Codable,Equatable,Hashable,Identifiable {
 struct BoardLayout: Codable, Equatable {
     var schemaVersion = 1
     var density: BoardDensity? = nil
+    var textPointSize: Int? = nil
+    var weatherRegionID: String? = nil
+    var weatherPlace: WeatherPlace? = nil
+    var newsCategories: [NewsCategory]? = nil
+    var hiddenTaskListIDs: Set<String>? = nil
+    var boardTextSize: BoardTextSize {
+        textPointSize.flatMap(BoardTextSize.init(rawValue:)) ?? .regular
+    }
+    var selectedWeatherPlace: WeatherPlace {
+        if let weatherPlace, weatherPlace.isValid { return weatherPlace }
+        return WeatherPlace.legacy(weatherRegionID)
+    }
     var groups: [ColumnGroup] = []
     var pinned = true
     var selectedTaskListID: String? = nil
@@ -61,7 +73,15 @@ struct BoardLayout: Codable, Equatable {
         let preferred=(presentationOrder?[scope] ?? []).filter { valid.contains($0) && seen.insert($0).inserted }
         return preferred+available.filter { seen.insert($0).inserted }
     }
-    func visibleTaskLists(_ available:[String])->[String] { ordered(available,scope:"task-lists") }
+    var newsTabs: [NewsCategory] { newsCategories ?? NewsCategory.defaults }
+    func visibleTaskLists(_ available:[String])->[String] {
+        ordered(available, scope: "task-lists").filter { hiddenTaskListIDs?.contains($0) != true }
+    }
+    mutating func setTaskListHidden(_ id: String, hidden: Bool) {
+        var ids = hiddenTaskListIDs ?? []
+        if hidden { ids.insert(id) } else { ids.remove(id) }
+        hiddenTaskListIDs = ids.isEmpty ? nil : ids
+    }
     mutating func reorder(_ source:String,before destination:String,available:[String],scope:String)->Bool {
         placeRelative(source,target:destination,after:false,available:available,scope:scope)
     }
@@ -138,6 +158,26 @@ struct BoardLayout: Codable, Equatable {
         groups.insert(group,at:destination)
     }
 }
+@MainActor
+func loadInstalledBoardLayout(in directory: URL, background: Bool = true) throws -> (LayoutStore, Bool) {
+    let files = FileManager.default
+    var directoryExists: ObjCBool = false
+    if !files.fileExists(atPath: directory.path, isDirectory: &directoryExists) || !directoryExists.boolValue {
+        try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+    let url = directory.appendingPathComponent("layout.json")
+    let firstLaunch = !files.fileExists(atPath: url.path)
+    let layout = LayoutStore(url: url, background: background)
+    if firstLaunch {
+        layout.update {
+            $0.normalWindowConfigured = true
+            $0.pinned = false
+            $0.edgeDockEnabled = true
+        }
+    }
+    return (layout, firstLaunch)
+}
+
 @MainActor final class LayoutStore: ObservableObject {
     @Published var model: BoardLayout
     @Published private(set) var sharedPreferenceNotice: String?
@@ -306,6 +346,13 @@ func runLayoutTests() throws {
     try check(restored.groups.first!.id == lastID,"group reorder")
     let old=try JSONDecoder().decode(BoardLayout.self,from:Data("{\"schemaVersion\":1,\"groups\":[],\"pinned\":false,\"selectedTaskListID\":\"personal\"}".utf8))
     try check(old.collapsedTaskIDs == nil && old.pinned == false && old.selectedTaskListID == "personal","legacy layout decodes without resetting preferences")
+    try check(old.boardTextSize == .regular && old.boardTextSize.scale == 1, "existing layouts keep the regular text size")
+    var largerText = old
+    largerText.textPointSize = BoardTextSize.extraLarge.rawValue
+    let savedTextSize = try JSONDecoder().decode(BoardLayout.self, from: JSONEncoder().encode(largerText))
+    try check(savedTextSize == largerText && savedTextSize.boardTextSize == .extraLarge, "text size persists with existing preferences")
+    largerText.textPointSize = 24
+    try check(largerText.boardTextSize == .regular && largerText.selectedTaskListID == old.selectedTaskListID, "unknown text sizes fall back without resetting the layout")
     restored.toggleTask("parent",listID:"personal")
     try check(restored.isTaskCollapsed("parent",listID:"personal") && !restored.isTaskCollapsed("parent",listID:"office"),"collapse scoped to list")
     restored=try JSONDecoder().decode(BoardLayout.self,from:JSONEncoder().encode(restored))

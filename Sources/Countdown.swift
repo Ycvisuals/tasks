@@ -98,64 +98,120 @@ struct CountdownState:Codable,Equatable {
     private func stopTicker() { ticker?.invalidate();ticker=nil }
 }
 
-struct CountdownBar:View {
+struct CountdownButton: View {
+    @ObservedObject var timer: CountdownStore
+    let expanded: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: timer.indicate ? "stopwatch.fill" : "stopwatch")
+                .boardIconFont(13, weight: .medium)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+                .background(.white.opacity(expanded ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(boardAccent)
+        .boardControlFocus()
+        .help(expanded ? "קיפול הטיימר" : "פתיחת הטיימר")
+        .accessibilityLabel("טיימר")
+        .accessibilityValue(status)
+    }
+
+    private var status: String {
+        let disclosure = expanded ? "פתוח" : "מקופל"
+        if timer.state.finished { return "הטיימר הסתיים, " + disclosure }
+        if timer.active || timer.paused {
+            let time = CountdownState.formatted(timer.remaining)
+            return (timer.paused ? "מושהה, " : "") + "זמן נותר \(time), " + disclosure
+        }
+        return disclosure
+    }
+}
+
+struct CountdownControls: View {
     @ObservedObject var timer:CountdownStore
-    @State private var showPicker=false
     @State private var hours=""
     @State private var minutes=""
     @State private var seconds=""
     private var customDuration:Int? { CountdownState.duration(hours:hours,minutes:minutes,seconds:seconds) }
     var body:some View {
-        HStack(spacing:8) {
+        Group {
             if timer.active || timer.paused {
-                Image(systemName:"timer").foregroundStyle(mint).boardFont(12).accessibilityHidden(true)
-                Spacer(minLength:2)
-                Text(CountdownState.formatted(timer.remaining)).boardFont(14,weight:.semibold)
-                    .monospacedDigit().foregroundStyle(timer.paused ? Color.secondary:mint)
-                    .environment(\.layoutDirection,.leftToRight)
-                    .accessibilityLabel("זמן נותר").accessibilityValue(CountdownState.formatted(timer.remaining))
-                ToolButton(symbol:timer.paused ? "play.fill":"pause.fill",help:timer.paused ? "המשך טיימר":"השהה טיימר",active:false) { timer.pauseOrResume() }
-                ToolButton(symbol:"xmark",help:"ביטול טיימר",active:false) { timer.reset() }
+                HStack(spacing: 8) {
+                    Text(CountdownState.formatted(timer.remaining)).boardFont(14,weight:.semibold)
+                        .monospacedDigit().foregroundStyle(timer.paused ? BoardPalette.secondaryText : boardAccent)
+                        .environment(\.layoutDirection,.leftToRight)
+                        .accessibilityLabel("זמן נותר").accessibilityValue(CountdownState.formatted(timer.remaining))
+                    Spacer(minLength: 2)
+                    Button(timer.paused ? "המשך" : "השהה") { timer.pauseOrResume() }
+                        .boardControlFocus()
+                        .accessibilityLabel(timer.paused ? "המשך טיימר" : "השהה טיימר")
+                    ToolButton(symbol:"xmark",help:"ביטול טיימר",active:false) { timer.reset() }
+                }
             } else {
-                Button {
-                    hours="";minutes="";seconds="";showPicker=true
-                } label: {
-                    HStack(spacing:7) {
-                        Image(systemName:timer.state.finished ? "bell.badge":"timer").boardFont(12).foregroundStyle(timer.state.finished ? Color.orange:mint)
-                        Spacer(minLength:0)
-                    }.frame(maxWidth:.infinity,minHeight:25).contentShape(Rectangle())
-                }.buttonStyle(.plain).help(timer.state.finished ? "הטיימר הסתיים. לחץ להפעלה מחדש":"הגדרת טיימר").accessibilityLabel(timer.state.finished ? "הטיימר הסתיים. הגדרת טיימר חדש":"הגדרת טיימר")
-                 .popover(isPresented:$showPicker,arrowEdge:.top) { picker }
+                durationControls
             }
-        }.padding(.horizontal,9).padding(.vertical,5).frame(minHeight:35)
+        }.padding(.horizontal,9).padding(.vertical,8).frame(maxWidth:.infinity,minHeight:35,alignment:.leading)
+            .buttonStyle(CountdownActionStyle())
             .background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:9)).occupiedRegion()
     }
-    private var picker:some View {
-        VStack(alignment:.leading,spacing:10) {
-            Text("משך הספירה").font(.system(size:13,weight:.semibold))
+    private var durationControls: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text(timer.state.finished ? "הטיימר הסתיים" : "משך הספירה").boardFont(13,weight:.semibold)
             HStack(spacing:5) {
                 ForEach(CountdownState.presets,id:\.self) { value in
                     Button("\(value) דק׳") { start(value*60) }
+                        .boardControlFocus()
                         .accessibilityLabel("טיימר ל־\(value) דקות")
                 }
             }
-            HStack(spacing:8) {
+            HStack(alignment:.bottom,spacing:6) {
                 durationField("שעות",value:$hours)
                 durationField("דקות",value:$minutes)
                 durationField("שניות",value:$seconds)
+                Spacer(minLength: 0)
+                Button("התחל", action: startCustomDuration)
+                    .boardControlFocus(customDuration != nil)
+                    .disabled(customDuration==nil)
             }
-            Button("התחל") { if let customDuration { start(customDuration) } }
-                .keyboardShortcut(.defaultAction).disabled(customDuration==nil)
-        }.padding(12).environment(\.layoutDirection,.rightToLeft)
+            .onSubmit(startCustomDuration)
+        }
     }
     private func durationField(_ title:String,value:Binding<String>)->some View {
         VStack(alignment:.center,spacing:3) {
-            Text(title).font(.system(size:10)).foregroundStyle(.secondary)
+            Text(title).boardFont(10).foregroundStyle(.secondary)
             TextField("00",text:value).textFieldStyle(.roundedBorder).multilineTextAlignment(.center)
+                .boardFont(NSFont.systemFontSize)
                 .frame(width:47).accessibilityLabel(title)
         }
     }
-    private func start(_ value:Int) { timer.start(value);showPicker=false }
+    private func start(_ value:Int) {
+        timer.start(value)
+        hours = ""
+        minutes = ""
+        seconds = ""
+    }
+
+    private func startCustomDuration() {
+        if let customDuration { start(customDuration) }
+    }
+}
+
+private struct CountdownActionStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .boardFont(BoardText.caption, weight: .medium)
+            .foregroundStyle(enabled ? BoardPalette.text : BoardPalette.secondaryText)
+            .padding(.horizontal, 9)
+            .frame(minHeight: 28)
+            .background(.white.opacity(configuration.isPressed ? 0.18 : 0.09),
+                        in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+    }
 }
 
 @MainActor func runCountdownTests() {

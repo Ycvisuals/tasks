@@ -95,6 +95,13 @@ struct NotionAssetDraft: Codable {
     private let background: Bool
     private let io = DispatchQueue(label: "batsad.asset-edits", qos: .userInitiated)
     var hasUnwrittenChanges: Bool { !queued.isEmpty }
+    private var openEditors: Set<UUID> = []
+    var hasOpenEditor: Bool { !openEditors.isEmpty }
+
+    func setEditor(_ id: UUID, isOpen: Bool) {
+        if isOpen { openEditors.insert(id) }
+        else { openEditors.remove(id) }
+    }
 
     init(directory: URL, preview: Bool, background: Bool = true) {
         url = directory.appendingPathComponent(preview ? "qa-notion-asset-edits.json" : "notion-asset-edits.json")

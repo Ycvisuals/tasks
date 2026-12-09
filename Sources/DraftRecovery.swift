@@ -19,6 +19,7 @@ struct LocalDraft: Codable, Identifiable {
     private var submitting: Set<String> = []
     private let writer: SnapshotWriter<[LocalDraft]>
     let url: URL
+    var hasOpenEditor: Bool { !active.isEmpty }
     var hasUnfinishedEditing: Bool { !active.isEmpty || !stored.isEmpty || !canWrite }
 
     var hasUnwrittenDrafts: Bool { writer.hasWork }
@@ -58,9 +59,14 @@ struct LocalDraft: Codable, Identifiable {
         active.values.contains { key in key[1] == "pageTask" && key[2] == listID && ids.contains(key[3]) }
             || stored.contains { draft in
                 let context = draft.context
-                let references = [context.row.id, context.parentID, context.afterID].compactMap { $0 }
+                let references = [context.row.id, context.parentID, context.afterID, context.beforeID].compactMap { $0 }
                 return context.target == "pageTask" && context.listID == listID && references.contains(where: ids.contains)
             }
+    }
+
+    func hasListDraft(_ listID: String) -> Bool {
+        active.values.contains { $0[2] == listID } ||
+        stored.contains { $0.context.listID == listID }
     }
 
     func update(_ session: LocalDraft, text: String) {

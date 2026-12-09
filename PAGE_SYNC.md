@@ -4,9 +4,7 @@ The native app contains no account credentials and makes no Page API calls. The 
 
 ## Source and scope
 
-Canonical Page: https://chatgpt.com/space/page_3d95d0e6a70c819198212ddbfd07e539
-
-Only task-table block `80cb6567-8e16-4302-a27c-330ac22c409a` is imported/edited. The current four cells are משרד, אישי, סידורים and אוטומציות. The parser supports the observed three-line Markdown table with rich HTML cells. Context paragraphs, formatting, parent task headings and nested checkboxes are preserved. Project and archive blocks are never included in an emitted write. All existing snapshot `columns`, including CRM and WhatsApp, remain unchanged by Page synchronization.
+Set the Page and task-table block IDs in the local `sync-sources.json` file described in [Notion sync](NOTION_SYNC.md). The bridge reads and edits only the configured task-table block. The parser supports the three-line Markdown table with one to twelve task lists and rich HTML cells. Context paragraphs, formatting, parent task headings and nested checkboxes are preserved. Project and archive blocks are never included in an emitted write. All existing snapshot `columns`, including CRM and WhatsApp, remain unchanged by Page synchronization.
 
 Task-list titles are limited to 120 characters, row labels to 2000 and rows to 100 per list. Unknown structure, ambiguous identities and complex rich labels fail closed or produce a conflict. The planner never flattens the Page into a newly generated table.
 
@@ -25,13 +23,17 @@ Outbox schemaVersion 2 accepts existing v1 edits unchanged alongside new records
 | target | operation | fields |
 | --- | --- | --- |
 | pageTask | replace | listID,rowID,basePageHash,baseText,text |
-| pageTask | add | listID,rowID (new UUID),basePageHash,text,parentID?,afterID?; baseText absent/null |
+| pageTask | add | listID,rowID (new UUID),basePageHash,text,parentID?,afterID?,beforeID?; baseText absent/null |
 | pageTask | setCompleted | listID,rowID,basePageHash,baseCompleted,completed |
 | pageTask | move | source listID,rowID,baseText,text,basePageHash,move |
 | pageList | rename | listID,basePageHash,baseText,text |
+| pageList | add | listID (new UUID),basePageHash,text |
+| pageList | delete | listID,basePageHash,baseText,text |
 | columnTitle | rename | columnID,baseText,text |
 
-Extra compatibility fields such as columnID, rowID on a list title, section or text on a checkbox are permitted. `parentID` identifies the parent of a nested addition. `afterID` identifies a preceding sibling at that same level. Task text can contain newlines, which are stored as `<br>` in the label paragraph to preserve the Markdown table structure.
+Extra compatibility fields such as columnID, rowID on a list title, section or text on a checkbox are permitted. `parentID` identifies the parent of a nested addition. Use up to one of `afterID` and `beforeID` to place the task relative to a sibling at that level. Task text can contain newlines, which are stored as `<br>` in the label paragraph to preserve the Markdown table structure.
+
+Create a list through the normal verified Page transaction. Include any pending list creation before an edit to or move into that list. Deletion requires a confirmed empty cell and the original Page hash, and preserves at least one list. The list menu can also hide and restore a list in the local layout. The Notion mirror represents list membership on each task row, so newly added rows carry the new list name after Page verification.
 
 Dropping a task on another list or indenting it with Tab queues one move for the branch. Its `move` record contains `destinationListID` and `branchIDs`, with optional `sourceParentID`, `parentID`, and `beforeID` for the original location and placement. Within a list, the operation changes the parent. Prepare includes earlier pending edits affecting the branch and relevant anchors. Read the guarded table back before finalization. The move retains every task ID, so the Notion mirror can update the list and parent fields on existing records. Undo queues the reverse move using the same guarded workflow.
 
@@ -39,7 +41,7 @@ Acknowledgements retain their original schema. Page acknowledgements add `pageHa
 
 ## Scheduler sequence
 
-Use absolute paths or work from `/Users/yotamcohen/dot-progress`. Commands below write bridge transaction state; only finalize publishes the snapshot and acknowledgements. Never supply a synthetic or old fixture as production Page evidence.
+Use absolute paths or work from `~/dot-progress`. Commands below write bridge transaction state; only finalize publishes the snapshot and acknowledgements. Never supply a synthetic or old fixture as production Page evidence.
 
 1. Read current `status.json` and run `python3 scripts/edits.py list-pending`.
 2. Inspect `python3 scripts/page_sync.py status` before starting anything new. If a transaction is unfinished, recover it first; do not overwrite it.
@@ -111,7 +113,7 @@ The connected Page write/readback round trip is an integration check performed b
 A prepared import with no edits or results and identical source and intended bytes cannot emit a Page write. If a fresh canonical read shows that Page content has since changed, use `retire-stale-read --page-read FRESH --transaction-id EXACT --expected-revision CURRENT` before preparing a new read-only import. It validates the exact journal and snapshot identities, retains the former journal in an audit file, and neither changes Page content nor acknowledges any edit. It explicitly rejects any transaction that could have emitted a write. For a matching source use the ordinary verify/finalize path.
 
 ### Confirmed task deletion
-The widget only offers deletion for a checkbox row without descendants and with no pending edits. Its confirmation queues one `pageTask/delete`, carrying the actual displayed Page hash and original text and completion. The planner requires the exact current source hash, rechecks the identity and leaf status, preserves every other row and stable identity, and uses the ordinary expected-hash write/readback. If the Page changed, it keeps the row and shows a conflict; never retry against a newly chosen identity. No deletion is inferred from a click on the pin, from checkbox completion, or from hiding a widget panel.
+The trash confirmation queues one `pageTask/delete` for a checkbox row without descendants or pending edits. Starting with Batsad 0.9.26, clearing the title of an existing checkbox row and pressing Return is also an explicit deletion request. When it has children, the request includes `promotedChildIDs` for the exact direct children to move up one level, including their complete branches. The planner verifies the current source hash, exact row, child list, and markup before writing. A mismatch leaves a visible conflict. The normal expected-hash write and readback preserve the surviving identities, and undo restores the exact markup and parent relationships. No deletion is inferred from a click on the pin, from checkbox completion, or from hiding a widget panel.
 
 Cmd+Z can queue a `pageTask/undoDelete` tied to the exact original deletion ID. Include it in ordinary Page preparation. Before a deletion is prepared the two requests are acknowledged together with a verified no-op. If a deletion already reached the Page, finalize its original transaction first. The undo then restores the exact verified markup and original row ID under the ordinary Page hash guard, provided the affected list still matches its state just after deletion. Changes to that list yield a conflict instead of overwriting its contents. The temporary local display of an undo is not a verified Page write.
 

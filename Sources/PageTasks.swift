@@ -27,14 +27,17 @@ struct PageTaskList: Codable, Identifiable, Equatable {
 // Completion remains the same action at every depth; only its presentation changes.
 struct TaskCompletionMark: View {
     let completed: Bool
-    let nested: Bool
+    let depth: Int
     @Environment(\.boardScale) private var scale
     var body: some View {
-        Image(systemName: nested
-              ? (completed ? "checkmark.square.fill" : "square")
-              : (completed ? "checkmark.circle.fill" : "circle"))
-            .boardFont(12,weight:.medium)
-            .foregroundStyle(completed ? mint:Color.secondary)
+        let symbol = switch depth {
+        case 0: completed ? "checkmark.circle.fill" : "circle"
+        case 1: completed ? "checkmark.square.fill" : "square"
+        default: completed ? "checkmark.square.fill" : "square.fill"
+        }
+        Image(systemName: symbol)
+            .boardIconFont(depth == 0 ? 12 : depth == 1 ? 10 : 8, weight: .medium)
+            .foregroundStyle(completed ? boardAccent:Color.secondary)
             .frame(width:24*scale,height:24*scale)
             .contentShape(Rectangle())
     }
@@ -199,16 +202,20 @@ func taskDropDestination(at point: CGPoint, lists: [String: CGRect], rows: [Task
 
 enum TaskPresentationDrag {
     static func scope(listID:String,parentID:String?)->String { "task-rows:"+listID+":"+(parentID ?? "root") }
-    static func ordered(_ rows:[PageTask],listID:String,layout:BoardLayout,pins:[TaskPin]?=nil)->[PageTask] {
-        let byID=Dictionary(rows.map{($0.id,$0)},uniquingKeysWith:{a,_ in a})
-        let siblings=Dictionary(grouping:rows) { task in task.parentID.flatMap { byID[$0] != nil ? $0:nil } }
-        let tree=PageTaskTree(rows)
-        let pinned=(pins ?? layout.taskPins ?? []).filter { $0.listID==listID }
+    static func pinPriority(in tree: PageTaskTree, listID: String, pins: [TaskPin]) -> [String: Int] {
+        let pinned = pins.filter { $0.listID == listID }
         var priority=[String:Int]()
         for (place,pin) in pinned.enumerated() {
-            guard let task=byID[pin.taskID],!task.completed,task.checkable != false,!task.missingSource else { continue }
+            guard let task=tree.byID[pin.taskID],!task.completed,task.checkable != false,!task.missingSource else { continue }
             for id in [task.id]+tree.ancestors(of:task) { if priority[id]==nil { priority[id]=place } }
         }
+        return priority
+    }
+    static func ordered(_ rows:[PageTask],listID:String,layout:BoardLayout,pins:[TaskPin]?=nil)->[PageTask] {
+        let tree = PageTaskTree(rows)
+        let byID = tree.byID
+        let siblings=Dictionary(grouping:rows) { task in task.parentID.flatMap { byID[$0] != nil ? $0:nil } }
+        let priority = pinPriority(in: tree, listID: listID, pins: pins ?? layout.taskPins ?? [])
         var seen=Set<String>();var result:[PageTask]=[]
         func walk(_ parentID:String?) {
             let regular=layout.ordered((siblings[parentID] ?? []).map(\.id),scope:scope(listID:listID,parentID:parentID))
@@ -223,6 +230,23 @@ enum TaskPresentationDrag {
         walk(nil)
         result.append(contentsOf: rows.filter{seen.insert($0.id).inserted})
         return result
+    }
+}
+@MainActor
+extension LayoutStore {
+    func placeNewTask(_ draft: EditDraft, in lists: [PageTaskList]) {
+        guard draft.isNew, let listID = draft.listID,
+              let list = lists.first(where: { $0.id == listID }) else { return }
+        let scope = TaskPresentationDrag.scope(listID: listID, parentID: draft.parentID)
+        let peers = list.items.filter { $0.parentID == draft.parentID && !$0.missingSource }.map(\.id)
+        update { model in
+            if let parent = draft.parentID, model.isTaskCollapsed(parent, listID: listID) {
+                model.toggleTask(parent, listID: listID)
+            }
+            if let anchor = draft.afterID ?? draft.beforeID, model.presentationOrder?[scope] != nil {
+                _ = model.placeRelative(draft.id, target: anchor, after: draft.afterID != nil, available: peers, scope: scope)
+            }
+        }
     }
 }
 func runPageTaskTreeTests() throws {
@@ -306,6 +330,28 @@ func resolveTaskPins(_ pins:[TaskPin],in lists:[PageTaskList]) -> [PinnedTaskRow
         return row
     }
 }
+private struct TaskRowActionLayout<Content: View, Actions: View>: View {
+    let showActions: Bool
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let actions: () -> Actions
+    @Environment(\.boardContentWidth) private var width
+    @Environment(\.boardTextSize) private var textSize
+
+    var body: some View {
+        let narrow = width < max(300, 300 * textSize.scale)
+        let layout = narrow
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: spacing))
+        layout {
+            content()
+            if !narrow || showActions {
+                actions().frame(maxWidth: narrow ? .infinity : nil, alignment: .trailing)
+            }
+        }
+    }
+}
+
 struct TaskHoverActions:View {
     let visible:Bool
     let pinned:Bool
@@ -315,13 +361,13 @@ struct TaskHoverActions:View {
     var body:some View {
         if visible { HStack(spacing:3) {
             Button(action:pin) {
-                Image(systemName:pinned ? "pin.slash":"pin").boardFont(10)
+                Image(systemName:pinned ? "pin.slash":"pin").boardIconFont(10)
                     .frame(width:21,height:21).contentShape(Rectangle())
-            }.buttonStyle(.plain).foregroundStyle(pinned ? mint:Color.secondary)
+            }.buttonStyle(.plain).foregroundStyle(pinned ? boardAccent:Color.secondary)
                 .help(pinned ? "הסר נעץ":"נעץ משימה").accessibilityLabel(pinned ? "הסר נעץ":"נעץ משימה")
                 .boardControlFocus()
             Button(role:.destructive,action:delete) {
-                Image(systemName:"trash").boardFont(10)
+                Image(systemName:"trash").boardIconFont(10)
                     .frame(width:21,height:21).contentShape(Rectangle())
             }.buttonStyle(.plain).foregroundStyle(.secondary).disabled(!canDelete)
                 .help(canDelete ? "מחק משימה":"לא ניתן למחוק משימה עם תתי־משימות או עריכה שטרם סונכרנה")
@@ -370,8 +416,8 @@ struct PinnedTasksCard:View {
                 layout.update { $0.togglePane("task-pins") }
             } label: {
                 HStack(spacing:6) {
-                    Image(systemName:folded ? "pin":"pin.fill").boardFont(12).foregroundStyle(mint)
-                    Text("\(rows.filter{!$0.task.completed}.count)").boardFont(9).foregroundStyle(.secondary)
+                    Image(systemName:folded ? "pin":"pin.fill").boardIconFont(12).foregroundStyle(boardAccent)
+                    Text("\(rows.filter{!$0.task.completed}.count)").boardFont(BoardText.caption).foregroundStyle(.secondary)
                     Spacer(minLength:0)
                 }.frame(minHeight:20).contentShape(Rectangle())
             }.buttonStyle(.plain).help(folded ? "הצגת משימות נעוצות":"קיפול משימות נעוצות")
@@ -388,26 +434,29 @@ struct PinnedTasksCard:View {
                     let focusID = TaskFocusID.pinnedRow(row.pin)
                     let actionsVisible = hoverPin == row.pin || keyboard?.lastFocused == focusID
                     let canDelete = !row.task.pending && !row.list.items.contains(where:{$0.parentID==row.task.id})
-                    HStack(alignment:.top,spacing:6) {
-                        Button { flip(row) } label: {
-                            TaskCompletionMark(completed:row.task.completed,nested:row.task.parentID != nil)
-                        }.buttonStyle(.plain).accessibilityLabel(row.task.completed ? "סימון כלא הושלם":"סימון כהושלם")
-                        VStack(alignment:.leading,spacing:2) {
-                            InlineEditableText(text:row.task.text,pending:row.task.pending,conflict:row.task.conflict,
-                                               onCreateSibling:{ addSibling(row.list.id,row.task.id) },
-                                               focusID:focusID,onSpace:{ flip(row) },
-                                               onDelete:canDelete ? { deleteRow=row;deletionAlert=true }:nil,context:editContext(row))
-                                .strikethrough(row.task.completed)
-                            Text(rtl(row.list.title)).boardFont(8.5).foregroundStyle(.secondary)
+                    TaskRowActionLayout(showActions: actionsVisible || undo[row.pin] != nil, spacing: 6) {
+                        HStack(alignment: .top, spacing: 6) {
+                            Button { flip(row) } label: {
+                                TaskCompletionMark(completed: row.task.completed, depth: PageTaskTree(row.list.items).ancestors(of: row.task).count)
+                            }.buttonStyle(.plain).accessibilityLabel(row.task.completed ? "סימון כלא הושלם":"סימון כהושלם")
+                            VStack(alignment:.leading,spacing:2) {
+                                InlineEditableText(text:row.task.text,pending:row.task.pending,conflict:row.task.conflict,
+                                                   onCreateSibling:{ addSibling(row.list.id,row.task.id) },
+                                                   focusID:focusID,onSpace:{ flip(row) },
+                                                   onDelete:canDelete ? { deleteRow=row;deletionAlert=true }:nil,context:editContext(row))
+                                    .strikethrough(row.task.completed)
+                                Text(rtl(row.list.title)).boardFont(BoardText.caption).foregroundStyle(.secondary)
+                            }
                         }
-                        if !row.task.completed { TaskHandoffButton(task:row.task,listID:row.list.id,revision:snapshot.revision,visible:actionsVisible) }
-                        Spacer(minLength:0)
-                        if undo[row.pin] != nil && row.task.completed {
-                            ToolButton(symbol:"arrow.uturn.backward",help:"ביטול סימון השלמה",active:true) { flip(row) }
+                    } actions: {
+                        HStack(spacing: 5) {
+                            if undo[row.pin] != nil && row.task.completed {
+                                ToolButton(symbol:"arrow.uturn.backward",help:"ביטול סימון השלמה",active:true) { flip(row) }
+                            }
+                            TaskHoverActions(visible:actionsVisible,pinned:true,canDelete:canDelete,
+                                pin:{ layout.toggleTaskPin(row.pin) },
+                                delete:{ deleteRow=row;deletionAlert=true })
                         }
-                        TaskHoverActions(visible:actionsVisible,pinned:true,canDelete:canDelete,
-                            pin:{ layout.toggleTaskPin(row.pin) },
-                            delete:{ deleteRow=row;deletionAlert=true })
                     }.id(focusID).contentShape(Rectangle()).background {
                         HoverProbe { over in
                             if over { hoverPin=row.pin } else if hoverPin==row.pin { hoverPin=nil }
@@ -419,8 +468,8 @@ struct PinnedTasksCard:View {
                 }
             }
         }.padding(density.spacing(9,12)).frame(maxWidth:.infinity,alignment:.leading)
-         .background(mint.opacity(0.07),in:RoundedRectangle(cornerRadius:11))
-         .overlay(RoundedRectangle(cornerRadius:11).strokeBorder(mint.opacity(0.16),lineWidth:0.6))
+         .background(boardAccent.opacity(0.07),in:RoundedRectangle(cornerRadius:11))
+         .overlay(RoundedRectangle(cornerRadius:11).strokeBorder(boardAccent.opacity(0.16),lineWidth:0.6))
          .occupiedRegion()
         .alert("למחוק את המשימה?",isPresented:$deletionAlert,presenting:deleteRow) { row in
             Button("מחיקה",role:.destructive) { deletionFailed = !edits.deleteTask(row.task,listID:row.list.id,snapshot:snapshot) }
@@ -430,8 +479,20 @@ struct PinnedTasksCard:View {
 
     }
 }
+private enum TaskListEntry: Identifiable {
+    case task(PageTask)
+    case draft(String, previous: PageTask?)
+
+    var id: String {
+        switch self {
+        case .task(let task): task.id
+        case .draft(let id, _): id
+        }
+    }
+}
+
 struct PageTasksCard: View {
-    let column:WorkColumn
+    @EnvironmentObject private var drafts: DraftStore
     let snapshot:Snapshot
     @ObservedObject var layout:LayoutStore
     @ObservedObject var edits:LocalEditStore
@@ -447,6 +508,7 @@ struct PageTasksCard: View {
     let search:String
     let addRequest:TaskAddRequest?
     let addSibling:(String,String)->Void
+    let removeList: (PageTaskList) -> Void
     var searching:Bool { !search.isEmpty }
     var folded:Bool { !searching && layout.model.isPaneCollapsed("list:"+listID) }
     @Environment(\.boardScale) var scale
@@ -455,9 +517,7 @@ struct PageTasksCard: View {
     var lists:[PageTaskList] { edits.lists(snapshot.taskLists ?? [],revision:snapshot.revision) }
     var selected:PageTaskList? { lists.first(where: { $0.id==listID }) }
     @State private var newTaskID:String?
-    @State private var draftParentID:String?
-    @State private var draftAfterID:String?
-    @State private var draftPlacement: TaskDraftPosition?
+    @State private var draftPosition = TaskDraftPosition(parentID: nil)
     @State private var editRowID: String?
     @State private var editRequest: UUID?
     @GestureState private var rowGestureActive = false
@@ -467,43 +527,63 @@ struct PageTasksCard: View {
     @State private var deletionFailed=false
     @State private var indentFailed=false
     @State private var headerHovered=false
-    @State private var showAll=false
+    @State private var rowsViewport = CGRect.null
     @State private var showCompleted=false
     @State private var undoTokens:[String:UUID]=[:]
     func addTask() { openDraft(parent:nil) }
-    func openDraft(parent:PageTask?) {
-        guard !searching else { return }
-        if folded { layout.update { $0.togglePane("list:"+listID) } }
-        if let parent,layout.model.collapsedTaskIDs?[listID]?.contains(parent.id)==true {
-            layout.update { $0.toggleTask(parent.id,listID:listID) }
+    private func addTaskAtBottom() { openDraft(parent: nil, atBottom: true) }
+    private func openDraft(parent: PageTask?, atBottom: Bool = false) {
+        guard !searching, let list = selected else { return }
+        let (peers, pinned) = displayedSiblings(of: parent?.id, in: list)
+        let position: TaskDraftPosition
+        if !atBottom, let first = peers.first(where: { pinned[$0.id] == nil }) {
+            position = TaskDraftPosition(parentID: parent?.id, beforeID: first.id)
+        } else {
+            position = TaskDraftPosition(parentID: parent?.id, afterID: peers.last?.id)
         }
-        draftParentID=parent?.id
-        draftAfterID=nil
-        draftPlacement=nil
-        if parent != nil { showAll=true }
-        newTaskID=UUID().uuidString
+        startDraft(at: position, id: UUID().uuidString, in: list)
     }
     func openRequestedDraft(_ request:TaskAddRequest) {
         guard request.listID==listID else { return }
         guard let after=request.afterID else { addTask();return }
         guard let list=selected,let anchor=list.items.first(where:{$0.id==after && !$0.missingSource}) else { return }
-        let hidden=PageTaskTree(list.items).ancestors(of:anchor).filter { layout.model.isTaskCollapsed($0,listID:listID) }
-        if folded || !hidden.isEmpty {
-            layout.update { model in
-                if model.isPaneCollapsed("list:"+listID) { model.togglePane("list:"+listID) }
-                for id in hidden { model.toggleTask(id,listID:listID) }
+        let (peers, pinned) = displayedSiblings(of: anchor.parentID, in: list)
+        var position = TaskDraftPosition(parentID: anchor.parentID, afterID: anchor.id)
+        if pinned[anchor.id] != nil {
+            if let first = peers.first(where: { pinned[$0.id] == nil }) {
+                position = TaskDraftPosition(parentID: anchor.parentID, beforeID: first.id)
+            } else {
+                position.afterID = peers.last?.id
             }
         }
-        showAll=true
-        if anchor.completed { showCompleted=true }
-        draftParentID=anchor.parentID
-        draftAfterID=anchor.id
-        draftPlacement=nil
-        newTaskID=request.id.uuidString
+        if anchor.completed { showCompleted = true }
+        startDraft(at: position, id: request.id.uuidString, in: list)
+    }
+    private func displayedSiblings(of parentID: String?, in list: PageTaskList) -> ([PageTask], [String: Int]) {
+        let pins = resolveTaskPins(layout.model.taskPins ?? [], in: lists)
+            .filter { $0.list.id == listID }.map { TaskPin(listID: listID, taskID: $0.task.id) }
+        let priority = TaskPresentationDrag.pinPriority(in: PageTaskTree(list.items), listID: listID, pins: pins)
+        let rows = TaskPresentationDrag.ordered(list.items, listID: listID, layout: layout.model, pins: pins)
+        return (rows.filter { $0.parentID == parentID && !$0.missingSource }, priority)
+    }
+    private func startDraft(at position: TaskDraftPosition, id: String, in list: PageTaskList) {
+        guard newTaskID == nil else { return }
+        if let parent = position.parentID {
+            let tree = PageTaskTree(list.items)
+            let branch = [parent] + (tree.byID[parent].map { tree.ancestors(of: $0) } ?? [])
+            layout.update { model in
+                for id in branch where model.isTaskCollapsed(id, listID: listID) { model.toggleTask(id, listID: listID) }
+            }
+        }
+        if folded { layout.update { $0.togglePane("list:" + listID) } }
+        draftPosition = position
+        newTaskID = id
     }
     func closeDraft() {
-        let returnTo = (draftAfterID ?? draftParentID).map { TaskFocusID.row(TaskPin(listID:listID,taskID:$0)) } ?? .list(listID)
-        newTaskID=nil;draftParentID=nil;draftAfterID=nil;draftPlacement=nil
+        let neighbor = draftPosition.afterID ?? draftPosition.beforeID ?? draftPosition.parentID
+        let returnTo = neighbor.map { TaskFocusID.row(TaskPin(listID:listID,taskID:$0)) } ?? .list(listID)
+        newTaskID = nil
+        draftPosition = TaskDraftPosition(parentID: nil)
         if let keyboard {
             DispatchQueue.main.async {
                 if newTaskID == nil && keyboard.focus.wrappedValue == nil { keyboard.focus.wrappedValue = returnTo }
@@ -527,15 +607,12 @@ struct PageTasksCard: View {
             if undoTokens[task.id]==token { undoTokens.removeValue(forKey:task.id) }
         }
     }
-    func visibleTaskIDs(_ rows:[PageTask],tree:PageTaskTree,collapsed:Set<String>) -> [String] {
-        let matches=rows.filter { task in
+    func visibleTaskIDs(_ rows:[PageTask],tree:PageTaskTree,collapsed:Set<String>) -> Set<String> {
+        Set(rows.filter { task in
             if searching { return task.text.localizedStandardContains(search) }
             return tree.visible(task,collapsed:collapsed) &&
                 (!task.completed || showCompleted || undoTokens[task.id] != nil || task.conflict)
-        }
-        if searching || showAll { return matches.map(\.id) }
-        let first=Set(matches.prefix(6).map(\.id))
-        return matches.filter { first.contains($0.id) || $0.conflict || undoTokens[$0.id] != nil }.map(\.id)
+        }.map(\.id))
     }
     func indentTask(_ task:PageTask,following parent:PageTask?) -> Bool {
         guard !searching,task.checkable != false,!task.missingSource,!task.conflict,
@@ -549,7 +626,6 @@ struct PageTasksCard: View {
         if layout.model.isTaskCollapsed(parent.id,listID:listID) {
             layout.update { $0.toggleTask(parent.id,listID:listID) }
         }
-        showAll=true
         return true
     }
     private func previous(_ id: String, editing: Bool) {
@@ -572,7 +648,6 @@ struct PageTasksCard: View {
                            snapshot: snapshot, currentSnapshot: currentSnapshot) {
             indentFailed = true
         }
-        showAll = true
         return true
     }
 
@@ -581,35 +656,47 @@ struct PageTasksCard: View {
         return EditDraft(row: TaskLine(id: task.id, section: "current", text: task.text, url: task.url),
                          isNew: isNew, revision: snapshot.revision, baseText: base, target: "pageTask", listID: listID,
                          pageHash: snapshot.taskPage?.hash, parentID: isNew ? task.parentID : nil,
-                         afterID: isNew ? (draftPlacement.map { $0.afterID } ?? draftAfterID) : nil)
+                         afterID: isNew ? draftPosition.afterID : nil,
+                         beforeID: isNew ? draftPosition.beforeID : nil)
     }
 
-    func draftEditor(_ id: String, tree: PageTaskTree, indentTarget: String? = nil, previousID: String? = nil) -> some View {
-        let parentID = draftPlacement.map { $0.parentID } ?? draftParentID
+    private func entries(_ rows: [PageTask], tree: PageTaskTree, shown: Set<String>) -> [TaskListEntry] {
+        var entries = rows.map(TaskListEntry.task)
+        if let id = newTaskID {
+            let index = draftPosition.insertionIndex(in: rows, tree: tree) ?? rows.count
+            let previous = rows[..<index].last { shown.contains($0.id) }
+            entries.insert(.draft(id, previous: previous), at: index)
+        }
+        return entries
+    }
+
+    private func searchBreadcrumb(_ path: [String]) -> some View {
+        let label = path.joined(separator: "  ←  ")
+        return Text(rtl(label)).boardFont(BoardText.caption)
+            .foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+            .help(label).accessibilityLabel("מיקום: " + path.joined(separator: ", "))
+    }
+
+    func draftEditor(_ id: String, tree: PageTaskTree, previous: PageTask?) -> some View {
+        let parentID = draftPosition.parentID
         let parent = parentID.flatMap { tree.byID[$0] }
         let depth = parent.map { tree.ancestors(of: $0).count + 1 } ?? 0
+        let indentTarget = previous.flatMap { row in
+            row.checkable != false && !row.conflict && !row.missingSource && !row.completed ? row.id : nil
+        }
         let task = PageTask(id: id, text: "", completed: false, parentID: parentID)
         let context = taskContext(task, isNew: true)
         return HStack(alignment: .top, spacing: 5 * scale) {
-            TaskCompletionMark(completed: false, nested: depth > 0).allowsHitTesting(false).accessibilityHidden(true)
+            TaskCompletionMark(completed: false, depth: depth).allowsHitTesting(false).accessibilityHidden(true)
             InlineEditableText(text: "", startEditing: true, onFinish: closeDraft,
                                onCreateSibling: { addSibling(listID, id) }, draftIndentTarget: indentTarget,
                                draftOutdent: parent.map { TaskDraftPosition(parentID: $0.parentID, afterID: $0.id) },
-                               onDraftPlaced: { draftPlacement = $0 },
-                               onPrevious: previousID.map { id in { previous(id, editing: $0) } },
-                               onSave: { placeDraftInLocalOrder(context) }, context: context)
+                               onDraftPlaced: { draftPosition = $0 },
+                               onPrevious: previous.map { row in { self.previous(row.id, editing: $0) } },
+                               onSave: { layout.placeNewTask($0, in: lists) }, context: context)
         }.modifier(TaskTreeInset(depth: min(depth, 6))).id(id)
     }
 
-    func placeDraftInLocalOrder(_ draft: EditDraft) {
-        if let parent = draft.parentID, layout.model.isTaskCollapsed(parent, listID: listID) {
-            layout.update { $0.toggleTask(parent, listID: listID) }
-        }
-        let scope = TaskPresentationDrag.scope(listID: listID, parentID: draft.parentID)
-        guard let after = draft.afterID, layout.model.presentationOrder?[scope] != nil, let list = selected else { return }
-        let peers = list.items.filter { $0.parentID == draft.parentID && !$0.missingSource && $0.id != draft.id }.map(\.id)
-        layout.update { _ = $0.placeRelative(draft.id, target: after, after: true, available: peers, scope: scope) }
-    }
     func convertSaver(_ task:PageTask)->((String,String)->Bool)? {
         guard task.checkable==false,!task.missingSource else { return nil }
         let revision=snapshot.revision, hash=snapshot.taskPage?.hash
@@ -623,21 +710,25 @@ struct PageTasksCard: View {
     var body:some View {
         VStack(alignment:.leading,spacing:density.spacing(7,10)) {
             if let list=selected {
+                let canRemove = !drafts.hasListDraft(list.id)
                 HStack(spacing:5) {
                     Button(action:foldList) {
-                        Image(systemName:"checklist").boardFont(11,weight:.medium).foregroundStyle(mint)
+                        Image(systemName:"checklist").boardIconFont(11,weight:.medium).foregroundStyle(boardAccent)
                     }.buttonStyle(.plain).disabled(searching).accessibilityLabel(folded ? "פתיחת הרשימה":"קיפול הרשימה")
-                    InlineEditableText(text:list.title,size:12,weight:.semibold,lineLimit:1,pending:edits.pending(target:"pageList",revision:snapshot.revision).contains(where:{ $0.listID==list.id }),conflict:listConflict,singleClick:foldList,
+                    InlineEditableText(text:list.title,size:BoardText.heading,weight:.semibold,lineLimit:2,pending:edits.pending(target:"pageList",revision:snapshot.revision).contains(where:{ $0.listID==list.id }),conflict:listConflict,singleClick:foldList,
                                        focusID:.list(listID),onBranchKey:searching ? nil:setListExpanded,context:listTitleContext(list))
-                        .frame(maxWidth:155)
+                        .layoutPriority(1)
                     Color.clear.frame(minWidth:5,maxWidth:.infinity).frame(height:23)
                         .contentShape(Rectangle()).onTapGesture(perform:foldList).accessibilityHidden(true)
                     if headerHovered || keyboard?.lastFocused == .list(listID) {
-                        Button(action:addTask) { Image(systemName:"plus").boardFont(10).frame(width:20,height:21).contentShape(Rectangle()) }
+                        Button(action:addTask) { Image(systemName:"plus").boardIconFont(10).frame(width:20,height:21).contentShape(Rectangle()) }
                             .buttonStyle(.plain).help("הוספת משימה").accessibilityLabel("הוספת משימה")
                     }
-                    Text("\(list.items.filter { $0.checkable != false && !$0.completed }.count)").boardFont(9).foregroundStyle(.secondary).help("משימות פתוחות")
+                    Text("\(list.items.filter { $0.checkable != false && !$0.completed }.count)").boardFont(BoardText.caption).fixedSize().foregroundStyle(.secondary).help("משימות פתוחות")
                     PaneFoldButton(title:list.title,folded:folded,action:foldList).disabled(searching)
+                    ToolButton(symbol: "minus", help: "הסרת הרשימה ״\(list.title)״", active: false) { removeList(list) }
+                        .boardControlFocus(canRemove)
+                        .disabled(!canRemove)
                 }.id(TaskFocusID.list(listID)).contentShape(Rectangle()).onHover { headerHovered=$0 }
                 .simultaneousGesture(DragGesture(minimumDistance:8,coordinateSpace:.named("widget-task-lists"))
                     .onChanged { listDrag($0,false) }.onEnded { listDrag($0,true) })
@@ -648,15 +739,17 @@ struct PageTasksCard: View {
                 let rows=TaskPresentationDrag.ordered(list.items,listID:list.id,layout:layout.model,pins:pinIDs)
                 let tree=PageTaskTree(list.items)
                 let collapsed=Set(layout.model.collapsedTaskIDs?[list.id] ?? [])
-                let shown=Set(visibleTaskIDs(rows,tree:tree,collapsed:collapsed))
+                let shown=visibleTaskIDs(rows,tree:tree,collapsed:collapsed)
                 let visibleTasks=rows.filter { shown.contains($0.id) && $0.checkable != false && !$0.missingSource }
                 let previousTasks=Dictionary(uniqueKeysWithValues:zip(visibleTasks.dropFirst().map(\.id),visibleTasks))
-                let afterBranch=draftAfterID.flatMap { tree.endOfBranch($0,in:rows) }
-                    .flatMap { rows[..<$0].last(where:{ shown.contains($0.id) })?.id }
-                let moreCount=rows.filter { tree.visible($0,collapsed:collapsed) && (!$0.completed || showCompleted || undoTokens[$0.id] != nil || $0.conflict) && !shown.contains($0.id) }.count
-                if let id=newTaskID,draftParentID==nil,afterBranch==nil { draftEditor(id,tree:tree) }
-                VStack(alignment:.leading,spacing:0) {
-                        ForEach(rows) { task in
+                ScrollViewReader { scroll in
+                    CategoryScrollView {
+                        VStack(alignment:.leading,spacing:0) {
+                        ForEach(entries(rows, tree: tree, shown: shown)) { entry in
+                            switch entry {
+                            case .draft(let id, let previous):
+                                draftEditor(id, tree: tree, previous: previous)
+                            case .task(let task):
                             let visible=shown.contains(task.id)
                             let depth=min(tree.ancestors(of:task).count,6)
                             let pin=TaskPin(listID:list.id,taskID:task.id)
@@ -666,60 +759,56 @@ struct PageTasksCard: View {
                             let canToggle=task.checkable != false && !task.missingSource
                             let canDelete=canToggle && !task.pending && !hasBranch
                             let actionsVisible=draggingTask==nil && (hoveredRow==task.id || keyboard?.lastFocused==focusID)
-                            HStack(alignment:.top,spacing:5*scale) {
-                                if task.checkable != false {
-                                    Button { toggle(task,list:list) } label: {
-                                        TaskCompletionMark(completed:task.completed,nested:depth>0)
-                                    }.buttonStyle(.plain).disabled(task.missingSource).help(task.completed ? "סימון כלא הושלם":"סימון כהושלם").accessibilityLabel((task.completed ? "לא הושלם: ":"הושלם: ")+task.text)
-                                }
-                                if hasBranch && !searching {
-                                    let folded=collapsed.contains(task.id)
-                                    Button { layout.update { $0.toggleTask(task.id,listID:list.id) } } label: {
-                                        Image(systemName:folded ? "chevron.left":"chevron.down")
-                                            .flipsForRightToLeftLayoutDirection(false)
-                                            .boardFont(9,weight:.semibold).foregroundStyle(.secondary)
-                                            .frame(width:24*scale,height:24*scale).contentShape(Rectangle())
-                                    }.buttonStyle(.plain)
-                                        .help(folded ? "הרחבת תתי־המשימות":"כיווץ תתי־המשימות")
-                                        .accessibilityLabel((folded ? "הרחב תתי־משימות: ":"כווץ תתי־משימות: ")+task.text)
-                                        .accessibilityValue(folded ? "מכווץ":"מורחב")
-                                }
-                                VStack(alignment:.leading,spacing:3) {
-                                    InlineEditableText(text:task.text,size:task.checkable == false ? 9.5:10.5,weight:task.checkable == false ? .semibold:.regular,
-                                                       pending:task.pending,conflict:task.conflict,editable:!task.missingSource,isVisible:visible,
-                                                       onCreateChild:canAddChild(task) ? { openDraft(parent:task) }:nil,
-                                                       onCreateSibling:{ addSibling(listID,task.id) },
-                                                       onIndent:!searching && canToggle ? { indentTask(task,following:previousTasks[task.id]) }:nil,
-                                                       onOutdent:!searching && canToggle && task.parentID != nil ? { outdentTask(task, rows: rows, tree: tree) }:nil,
-                                                       onPrevious:previousTasks[task.id].map { row in { previous(row.id, editing: $0) } },
-                                                       editRequest:editRowID == task.id ? editRequest:nil,
-                                                       makeCheckable:convertSaver(task),
-                                                       focusID:focusID,onSpace:canToggle ? { toggle(task,list:list) }:nil,
-                                                       onBranchKey:hasBranch && !searching ? { expanded in
-                                                           if expanded == collapsed.contains(task.id) { layout.update { $0.toggleTask(task.id,listID:list.id) } }
-                                                       }:nil,
-                                                       onDelete:canDelete ? { deleteTask=task;deletionAlert=true }:nil,context:taskContext(task))
-                                        .foregroundStyle(task.completed ? Color.secondary:Color.primary).strikethrough(task.completed)
-                                    if searching && visible {
-                                        let path = tree.breadcrumb(for:task,in:list.title)
-                                        Text(rtl(path.joined(separator:"  ←  "))).boardFont(9)
-                                            .foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
-                                            .help(path.joined(separator:"  ←  "))
-                                            .accessibilityLabel("מיקום: " + path.joined(separator:", "))
+                            TaskRowActionLayout(showActions: actionsVisible || undoTokens[task.id] != nil, spacing: 5 * scale) {
+                                HStack(alignment: .top, spacing: 5 * scale) {
+                                    if task.checkable != false {
+                                        Button { toggle(task,list:list) } label: {
+                                            TaskCompletionMark(completed: task.completed, depth: depth)
+                                        }.buttonStyle(.plain).disabled(task.missingSource).help(task.completed ? "סימון כלא הושלם":"סימון כהושלם").accessibilityLabel((task.completed ? "לא הושלם: ":"הושלם: ")+task.text)
                                     }
-                                }.padding(.top,4*scale)
-                                if task.checkable != false && !task.completed && !task.missingSource {
-                                    TaskHandoffButton(task:task,listID:list.id,revision:snapshot.revision,visible:actionsVisible)
+                                    if hasBranch && !searching {
+                                        let folded=collapsed.contains(task.id)
+                                        Button { layout.update { $0.toggleTask(task.id,listID:list.id) } } label: {
+                                            Image(systemName:folded ? "chevron.left":"chevron.down")
+                                                .flipsForRightToLeftLayoutDirection(false)
+                                                .boardIconFont(9,weight:.semibold).foregroundStyle(.secondary)
+                                                .frame(width:24*scale,height:24*scale).contentShape(Rectangle())
+                                        }.buttonStyle(.plain)
+                                            .help(folded ? "הרחבת תתי־המשימות":"כיווץ תתי־המשימות")
+                                            .accessibilityLabel((folded ? "הרחב תתי־משימות: ":"כווץ תתי־משימות: ")+task.text)
+                                            .accessibilityValue(folded ? "מכווץ":"מורחב")
+                                    }
+                                    VStack(alignment:.leading,spacing:3) {
+                                        InlineEditableText(text:task.text,weight:task.checkable == false ? .semibold:.regular,
+                                                           pending:task.pending,conflict:task.conflict,editable:!task.missingSource,isVisible:visible,
+                                                           onCreateChild:canAddChild(task) ? { openDraft(parent:task) }:nil,
+                                                           onCreateSibling:{ addSibling(listID,task.id) },
+                                                           onIndent:!searching && canToggle ? { indentTask(task,following:previousTasks[task.id]) }:nil,
+                                                           onOutdent:!searching && canToggle && task.parentID != nil ? { outdentTask(task, rows: rows, tree: tree) }:nil,
+                                                           onPrevious:previousTasks[task.id].map { row in { previous(row.id, editing: $0) } },
+                                                           editRequest:editRowID == task.id ? editRequest:nil,
+                                                           makeCheckable:convertSaver(task),
+                                                           focusID:focusID,onSpace:canToggle ? { toggle(task,list:list) }:nil,
+                                                           onBranchKey:hasBranch && !searching ? { expanded in
+                                                               if expanded == collapsed.contains(task.id) { layout.update { $0.toggleTask(task.id,listID:list.id) } }
+                                                           }:nil,
+                                                           onDelete:canDelete ? { deleteTask=task;deletionAlert=true }:nil,context:taskContext(task))
+                                            .foregroundStyle(task.completed ? BoardPalette.secondaryText : BoardPalette.text).strikethrough(task.completed)
+                                        if searching && visible {
+                                            searchBreadcrumb(tree.breadcrumb(for: task, in: list.title))
+                                        }
+                                    }.padding(.top,4*scale)
                                 }
-
-                                Spacer(minLength:0)
-                                if let _=undoTokens[task.id],task.completed {
-                                    ToolButton(symbol:"arrow.uturn.backward",help:"ביטול סימון השלמה",active:true) { toggle(task,list:list) }
-                                }
-                                if task.checkable != false && !task.missingSource {
-                                    TaskHoverActions(visible:actionsVisible,pinned:savedPin != nil,canDelete:canDelete,
-                                        pin:{ layout.toggleTaskPin(savedPin ?? pin) },
-                                        delete:{ deleteTask=task;deletionAlert=true })
+                            } actions: {
+                                HStack(spacing: 5) {
+                                    if let _=undoTokens[task.id],task.completed {
+                                        ToolButton(symbol:"arrow.uturn.backward",help:"ביטול סימון השלמה",active:true) { toggle(task,list:list) }
+                                    }
+                                    if task.checkable != false && !task.missingSource {
+                                        TaskHoverActions(visible:actionsVisible,pinned:savedPin != nil,canDelete:canDelete,
+                                            pin:{ layout.toggleTaskPin(savedPin ?? pin) },
+                                            delete:{ deleteTask=task;deletionAlert=true })
+                                    }
                                 }
                             }.modifier(TaskTreeInset(depth:depth))
                             .background {
@@ -750,12 +839,12 @@ struct PageTasksCard: View {
                             }
                             .background {
                                 if drop?.rowID == task.id, drop?.relation == .child {
-                                    RoundedRectangle(cornerRadius: 5).fill(mint.opacity(0.16)).allowsHitTesting(false)
+                                    RoundedRectangle(cornerRadius: 5).fill(boardAccent.opacity(0.16)).allowsHitTesting(false)
                                 }
                             }
                             .overlay(alignment: drop?.relation == .after ? .bottom : .top) {
                                 if drop?.rowID == task.id, drop?.relation != .child {
-                                    Rectangle().fill(mint).frame(height: 2).allowsHitTesting(false)
+                                    Rectangle().fill(boardAccent).frame(height: 2).allowsHitTesting(false)
                                 }
                             }
                             .opacity(draggingTask == pin ? 0.55 : 1)
@@ -763,31 +852,41 @@ struct PageTasksCard: View {
                             .frame(height:visible ? nil:0,alignment:.top).clipped()
                             .opacity(visible ? 1:0).allowsHitTesting(visible).accessibilityHidden(!visible)
                             .id(focusID)
-                            if visible,let id=newTaskID {
-                                if task.id==afterBranch {
-                                    let indentTarget = canToggle && !task.conflict && !task.completed ? task.id : nil
-                                    draftEditor(id, tree: tree, indentTarget: indentTarget, previousID: task.id)
-                                } else if draftAfterID == nil, draftParentID == task.id, !collapsed.contains(task.id) {
-                                    draftEditor(id, tree: tree, previousID: task.id)
-                                }
                             }
                         }
-                }.frame(maxWidth:.infinity,alignment:.leading)
+                        }
+                        .background { ScrollDuringTaskDrag(active: draggingTask != nil, insideCategory: true) { _ in } }
+                    }
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("widget-task-lists")) } action: { rowsViewport = $0 }
+                    .transformPreference(TaskRowFrames.self) { frames in
+                        frames = frames.compactMapValues { row in
+                            let visible = row.intersection(rowsViewport)
+                            return visible.isEmpty ? nil : visible
+                        }
+                    }
+                    .onChange(of: keyboard?.focus.wrappedValue) { _, focus in
+                        guard case .row(let pin) = focus, pin.listID == listID else { return }
+                        scroll.scrollTo(TaskFocusID.row(pin))
+                    }
+                    .onChange(of: newTaskID, initial: true) { _, id in
+                        guard let id else { return }
+                        DispatchQueue.main.async { scroll.scrollTo(id) }
+                    }
+                    .onChange(of: revealDrop, initial: true) { _, request in
+                        guard let request, request.pin.listID == listID else { return }
+                        DispatchQueue.main.async { scroll.scrollTo(TaskFocusID.row(request.pin)) }
+                    }
+                }
 
-                if searching && shown.isEmpty { Text("אין משימות תואמות").boardFont(10).foregroundStyle(.secondary) }
+                if searching && shown.isEmpty { Text("אין משימות תואמות").boardFont(BoardText.caption).foregroundStyle(.secondary) }
                 if !searching {
                     HStack {
-                        if moreCount>0 || showAll {
-                            Button { showAll.toggle() } label: {
-                                HStack(spacing:4) {
-                                    Image(systemName:showAll ? "chevron.up":"chevron.down")
-                                    if !showAll { Text("\(moreCount)") }
-                                }.boardFont(10,weight:.medium).foregroundStyle(mint)
-                            }.buttonStyle(.plain).help(showAll ? "הצג פחות":"הצג עוד \(moreCount)")
-                             .accessibilityLabel(showAll ? "הצג פחות":"הצג עוד \(moreCount)")
-                             .taskKeyboardTarget(.more(listID)).id(TaskFocusID.more(listID))
-                        }
-                        Spacer()
+                        Color.clear.frame(maxWidth: .infinity).frame(height: 22)
+                            .contentShape(Rectangle()).onTapGesture(count: 2, perform: addTaskAtBottom)
+                            .help("לחיצה כפולה להוספת משימה בסוף הרשימה")
+                            .accessibilityLabel("הוספת משימה בסוף הרשימה")
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityAction { addTaskAtBottom() }
                         let done=rows.filter { $0.completed && $0.checkable != false && undoTokens[$0.id]==nil }.count
                         if done>0 {
                             Button { showCompleted.toggle() } label: {
@@ -802,7 +901,7 @@ struct PageTasksCard: View {
                     }
                 }
                 }
-            } else { Text("לא נמצאה רשימת משימות").boardFont(10);Spacer() }
+            } else { Text("לא נמצאה רשימת משימות").boardFont(BoardText.caption);Spacer() }
         }.padding(density.spacing(9,12))
             .frame(maxWidth:.infinity)
             .frame(minHeight:39,alignment:.topLeading)
@@ -812,12 +911,10 @@ struct PageTasksCard: View {
                 if let list=selected {
                     Button("הוספת משימה לרשימת "+list.title,action:addTask)
                 }
-                if let url=safeURL(column.sourceURL) { Link("פתיחת דף המשימות",destination:url) }
                 Button("הוצאה לעמודה נפרדת",action:detach)
             }
             .multilineTextAlignment(.leading)
             .onChange(of: rowGestureActive) { _, active in if !active { cancelDrag(listID) } }
-        .onChange(of: revealDrop) { _, request in if request?.pin.listID == listID { showAll = true } }
         .onChange(of:addRequest) { _,request in if let request { openRequestedDraft(request) } }
             .alert("למחוק את המשימה?",isPresented:$deletionAlert,presenting:deleteTask) { task in
                 Button("מחיקה",role:.destructive) { deletionFailed = !edits.deleteTask(task,listID:listID,snapshot:snapshot) }

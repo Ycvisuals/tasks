@@ -3,6 +3,7 @@ import CryptoKit
 import ImageIO
 import SwiftUI
 import Combine
+import ServiceManagement
 import UniformTypeIdentifiers
 
 struct Snapshot: Codable {
@@ -44,10 +45,14 @@ struct GeneralNews: Decodable {
     let world:[Article]
 }
 struct MarketQuotes: Decodable {
-    struct Quote: Decodable { let value:Double; let asOf:String }
+    struct Quote: Decodable { let value:Double; let asOf:String; let changePercent: Double? }
     let schemaVersion:Int
     let usdIls:Quote?
     let btcUsd:Quote?
+    let eurIls: Quote?
+    let gbpIls: Quote?
+    let chfIls: Quote?
+    let ethUsd: Quote?
 }
 struct NewsArchive: Decodable { let items: [DailyNews.Story] }
 struct NewsReplacement: Codable, Equatable {
@@ -233,9 +238,34 @@ private struct BoardReadback {
     var market: MarketQuotes?
     var generalNews: GeneralNews?
     var assets: NotionAssets?
+    var savedNewsReceipt: SavedNewsReceipt?
     var statusFailed = false
     var artwork: [URL: CGImage?] = [:]
     var artworkIndex: [URL: URL]?
+}
+
+@MainActor
+func runCleanInstallTest(sample: URL) throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent("Batsad-install-" + UUID().uuidString, isDirectory: true)
+    defer { try? files.removeItem(at: directory) }
+    let (layout, firstLaunch) = try loadInstalledBoardLayout(in: directory, background: false)
+    let status = directory.appendingPathComponent("status.json")
+    precondition(firstLaunch && layout.model.edgeDockEnabled == true && layout.model.automaticTiling != true)
+    precondition(!files.fileExists(atPath: status.path))
+    let sampleBytes = try Data(contentsOf: sample)
+    try sampleBytes.write(to: status, options: .atomic)
+    let snapshot = try decodeSnapshot(Data(contentsOf: status))
+    precondition(snapshot.taskLists?.count == 4)
+    layout.update {
+        $0.density = .spacious
+        $0.edgeDockEnabled = false
+        $0.edgeDockWidth = 320
+    }
+    let (restored, subsequentLaunch) = try loadInstalledBoardLayout(in: directory, background: false)
+    let actualBytes = try Data(contentsOf: status)
+    precondition(!subsequentLaunch && restored.model == layout.model && actualBytes == sampleBytes)
+    print("PASS clean install: data directory, default dock, four synthetic lists, and preservation on reopen")
 }
 
 // All mutable cache members are confined to BoardStore's serial read queue.
@@ -259,6 +289,9 @@ private final class BoardFiles: @unchecked Sendable {
 
     func read() -> BoardReadback {
         var result = BoardReadback()
+        result.savedNewsReceipt = try? changed("saved-news-receipt.json") { bytes in
+            try JSONDecoder().decode(SavedNewsReceipt.self, from: bytes)
+        }
         result.assets = try? changed("notion-assets.json", decode: NotionAssets.decode)
         result.market = try? changed("market-quotes.json") { bytes in
             let value = try JSONDecoder().decode(MarketQuotes.self, from: bytes)
@@ -341,6 +374,7 @@ private final class BoardFiles: @unchecked Sendable {
     @Published private(set) var artworkIndex: [URL: URL] = [:]
     @Published var error: String?
     let assetEdits: NotionAssetEditStore
+    let savedNews: SavedNewsStore
     private let directory: URL
     private let files: BoardFiles
     private let io = DispatchQueue(label: "batsad.board-read", qos: .utility)
@@ -362,6 +396,7 @@ private final class BoardFiles: @unchecked Sendable {
         self.directory = directory
         files = BoardFiles(directory)
         assetEdits = NotionAssetEditStore(directory: directory, preview: isRendering)
+        savedNews = SavedNewsStore(directory: directory, preview: isRendering)
         let choicesURL = directory.appendingPathComponent(isRendering ? "qa-news-feedback.json" : "news-feedback.json")
         feedbackWriter = SnapshotWriter(label: "batsad.news-feedback", background: true) { choices in
             try editEncoder().encode(choices).write(to: choicesURL, options: .atomic)
@@ -374,6 +409,7 @@ private final class BoardFiles: @unchecked Sendable {
             MainActor.assumeIsolated {
                 guard let self else { tick.invalidate(); return }
                 self.feedbackWriter.retry()
+                self.savedNews.retry()
                 self.reload()
             }
         }
@@ -429,6 +465,7 @@ private final class BoardFiles: @unchecked Sendable {
     private func apply(_ result: BoardReadback) {
         loading = false
         lastRead = Date()
+        if let receipt = result.savedNewsReceipt { savedNews.accept(receipt) }
         if let assets = result.assets, let date = assets.observedDate, date >= (notionAssets?.observedDate ?? .distantPast) {
             notionAssets = assets
             if !isRendering {
@@ -510,17 +547,37 @@ func statusText(_ status: String) -> String {
     ["active":"בטיפול", "waiting":"ממתין", "blocked":"חסום", "done":"הושלם", "unknown":"לא אומת"][status] ?? "לא אומת"
 }
 func statusColor(_ status: String) -> Color {
-    switch status { case "active": return Color(red:0.54,green:0.86,blue:0.74)
-    case "waiting": return Color(red:0.96,green:0.74,blue:0.43)
-    case "blocked": return Color(red:0.96,green:0.57,blue:0.52)
-    case "done": return Color(red:0.55,green:0.74,blue:0.97)
+    switch status { case "active": return boardAccent
+    case "waiting": return Color(nsColor: .systemOrange)
+    case "blocked": return Color(nsColor: .systemRed)
+    case "done": return Color(nsColor: .systemGreen)
     default: return .secondary }
 }
-struct NativeMaterial: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView(); view.material = .hudWindow; view.blendingMode = .behindWindow; view.state = .active; view.appearance = NSAppearance(named:.darkAqua); return view
+
+struct BoardMaterial: View {
+    var material: NSVisualEffectView.Material = .sidebar
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        if reduceTransparency {
+            Color(nsColor: .windowBackgroundColor)
+        } else {
+            WindowBlur(material: material)
+        }
     }
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+private struct WindowBlur: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+    func updateNSView(_ view: NSVisualEffectView, context: Context) { view.material = material }
 }
 
 let boardBaseHeight: CGFloat = 615
@@ -533,9 +590,9 @@ struct PaneFoldButton: View {
     let action: () -> Void
     var body: some View {
         Button(action:action) {
-            Image(systemName: folded ? "chevron.left":"chevron.down").boardFont(9,weight:.semibold)
+            Image(systemName: folded ? "chevron.left":"chevron.down").boardIconFont(9,weight:.semibold)
                 .flipsForRightToLeftLayoutDirection(false).frame(width:21,height:18).contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundStyle(mint)
+        }.buttonStyle(.plain).foregroundStyle(boardAccent)
             .help(folded ? "הרחבה":"מזעור").accessibilityLabel((folded ? "הרחבה: ":"מזעור: ")+title)
     }
 }
@@ -549,21 +606,37 @@ struct SectionFoldButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                Text(title).boardFont(10, weight: .semibold).foregroundStyle(.secondary)
+                Text(title).boardFont(BoardText.heading, weight: .semibold)
                 Spacer(minLength: 4)
                 Image(systemName: folded ? "chevron.left" : "chevron.down")
-                    .boardFont(9, weight: .semibold).foregroundStyle(mint)
+                    .boardIconFont(9, weight: .semibold).foregroundStyle(boardAccent)
                     .flipsForRightToLeftLayoutDirection(false).accessibilityHidden(true)
             }.frame(maxWidth: .infinity, minHeight: 28).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).boardControlFocus()
+        .buttonStyle(.plain).boardControlFocus(category: true)
         .accessibilityLabel(title).accessibilityValue(folded ? "מקופל" : "פתוח")
         .accessibilityAddTraits(.isHeader)
         .help(hint ?? (folded ? "פתיחת הקטגוריה" : "קיפול הקטגוריה"))
     }
 }
 
-let mint = Color(red:0.54,green:0.86,blue:0.74)
+let boardAccent = Color(nsColor: .controlAccentColor)
+enum BoardPalette {
+    static let cornerRadius: CGFloat = 16
+    static let border = Color(nsColor: .separatorColor)
+    static let textColor = brighterLabel(.labelColor)
+    static let text = Color(nsColor: textColor)
+    static let secondaryText = Color(nsColor: brighterLabel(.secondaryLabelColor))
+    static let accentText = boardAccent.mix(with: .white, by: 0.20)
+
+    private static func brighterLabel(_ color: NSColor) -> NSColor {
+        var label = color
+        NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance {
+            label = color.usingColorSpace(.sRGB) ?? color
+        }
+        return label.withAlphaComponent(min(1, label.alphaComponent * 1.20))
+    }
+}
 struct CompactBullets: View {
     let title: String; let items: [String]; let next: Bool
     var body: some View {
@@ -571,9 +644,9 @@ struct CompactBullets: View {
             Text(title).boardFont(9,weight:.medium).foregroundStyle(.secondary)
             ForEach(Array(items.enumerated()),id:\.offset) { _,item in
                 HStack(alignment:.top,spacing:5) {
-                    Image(systemName:next ? "arrow.left":"circle.fill").boardFont(next ? 7:3,weight:.medium)
-                        .foregroundStyle(next ? mint:Color.secondary).frame(width:7,height:13)
-                    Text(rtl(item)).boardFont(10.5).lineSpacing(1).fixedSize(horizontal:false,vertical:true)
+                    Image(systemName:next ? "arrow.left":"circle.fill").boardIconFont(next ? 7:3,weight:.medium)
+                        .foregroundStyle(next ? boardAccent:Color.secondary).frame(width:7,height:13)
+                    Text(rtl(item)).boardFont(BoardText.body).lineSpacing(1).fixedSize(horizontal:false,vertical:true)
                 }
             }
         }
@@ -607,7 +680,7 @@ struct CompactCard: View {
     var body: some View {
         VStack(alignment:.leading,spacing:7) {
             HStack(spacing:5) {
-                Image(systemName:column.symbol).boardFont(11,weight:.medium).foregroundStyle(mint)
+                Image(systemName:column.symbol).boardIconFont(11,weight:.medium).foregroundStyle(boardAccent)
                 InlineEditableText(text:displayTitle,size:12,weight:.semibold,lineLimit:1,pending:titleEdit != nil,conflict:titleEdit.map { edits.isConflict($0.id) } ?? false,doubleClick:{ details=true },columnID:column.id,context:titleContext())
                 Spacer(minLength:2)
                 Circle().fill(statusColor(column.status)).frame(width:5,height:5)
@@ -622,15 +695,15 @@ struct CompactCard: View {
             if let stages=column.stages,!stages.isEmpty {
                 VStack(alignment:.leading,spacing:3*scale) {
                     Text(rtl("\(stages.filter(\.complete).count) מתוך \(stages.count) שלבים")).boardFont(8).foregroundStyle(.secondary)
-                    ProgressView(value:Double(stages.filter(\.complete).count),total:Double(stages.count)).progressViewStyle(.linear).tint(mint)
+                    ProgressView(value:Double(stages.filter(\.complete).count),total:Double(stages.count)).progressViewStyle(.linear).tint(boardAccent)
                 }.help(stages.map { ($0.complete ? "✓ ":"○ ")+$0.title }.joined(separator:"\n"))
             }
             if compressed {
                 VStack(alignment:.leading,spacing:6) {
-                    if let line=currentRows.first { InlineEditableText(text:line.row.text,pending:line.pending,conflict:line.conflict,columnID:column.id,context:rowContext(line.row)) } else { Text(rtl(column.summary)).boardFont(10.5).lineLimit(2) }
+                    if let line=currentRows.first { InlineEditableText(text:line.row.text,pending:line.pending,conflict:line.conflict,columnID:column.id,context:rowContext(line.row)) } else { Text(rtl(column.summary)).boardFont(BoardText.body).lineLimit(2) }
                     HStack(alignment:.top,spacing:4) {
-                        Image(systemName:"arrow.left").boardFont(7).foregroundStyle(mint).frame(height:12)
-                        if let line=nextRows.first { InlineEditableText(text:line.row.text,size:10,pending:line.pending,conflict:line.conflict,columnID:column.id,context:rowContext(line.row)) } else { Text("אין צעד נוסף").boardFont(10) }
+                        Image(systemName:"arrow.left").boardIconFont(7).foregroundStyle(boardAccent).frame(height:12)
+                        if let line=nextRows.first { InlineEditableText(text:line.row.text,pending:line.pending,conflict:line.conflict,columnID:column.id,context:rowContext(line.row)) } else { Text("אין צעד נוסף").boardFont(10) }
                     }
                     Spacer(minLength:0)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
@@ -641,12 +714,12 @@ struct CompactCard: View {
                     }.frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,1)
             }
             HStack(spacing:4) {
-                Button { details = true } label: { Image(systemName:"info.circle").boardFont(8.5) }.buttonStyle(.plain).help("כל הפרטים")
+                Button { details = true } label: { Image(systemName:"info.circle").boardIconFont(8.5) }.buttonStyle(.plain).help("כל הפרטים")
                 if let url = safeURL(column.sourceURL) {
-                    Link(destination:url) { Image(systemName:"arrow.up.left.square").boardFont(9) }.help(column.sourceLabel)
+                    Link(destination:url) { Image(systemName:"arrow.up.left.square").boardIconFont(9) }.help(column.sourceLabel)
                 }
                 if column.id == "tasks" {
-                    Button { (NSApp.delegate as? AppDelegate)?.presentEditor(columnID:column.id,draft:EditDraft(row:TaskLine(id:"user-"+UUID().uuidString,section:"next",text:"",url:nil),isNew:true,revision:revision)) } label: { Image(systemName:"plus").boardFont(9) }.buttonStyle(.plain).help("הוספת שורה למשימות").accessibilityLabel("הוספת משימה")
+                    Button { (NSApp.delegate as? AppDelegate)?.presentEditor(columnID:column.id,draft:EditDraft(row:TaskLine(id:"user-"+UUID().uuidString,section:"next",text:"",url:nil),isNew:true,revision:revision)) } label: { Image(systemName:"plus").boardIconFont(9) }.buttonStyle(.plain).help("הוספת שורה למשימות").accessibilityLabel("הוספת משימה")
                 }
                 Text("נבדק \(dateText(column.verifiedAt))").boardFont(8).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength:0)
@@ -776,7 +849,7 @@ struct ToolButton: View {
     @State private var hovered = false
     var body: some View {
         Button(action:action) {
-            Image(systemName:symbol).boardFont(10,weight:.medium).foregroundStyle(active ? mint:Color.primary.opacity(0.75))
+            Image(systemName:symbol).boardIconFont(10,weight:.medium).foregroundStyle(active ? boardAccent:Color.primary.opacity(0.75))
                 .frame(width:23,height:25)
                 .background(Color.white.opacity(hovered ? 0.10:0.035),in:RoundedRectangle(cornerRadius:7))
         }.buttonStyle(.plain).onHover { hovered = $0 }.help(help).accessibilityLabel(help).occupiedRegion()
@@ -786,7 +859,7 @@ struct InsertionTarget: View {
     let dropped: () -> Bool
     @State private var over = false
     var body: some View {
-        Color.clear.frame(width:5).overlay { if over { RoundedRectangle(cornerRadius:2).fill(mint).frame(width:2) } }
+        Color.clear.frame(width:5).overlay { if over { RoundedRectangle(cornerRadius:2).fill(boardAccent).frame(width:2) } }
             .onDrop(of:[UTType.plainText],isTargeted:$over) { _ in dropped() }
     }
 }
@@ -814,16 +887,17 @@ private struct NewsDisclosure<Actions: View>: View {
                         }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(rtl(title))
-                                .boardFont(expanded ? 15 : 10.5, weight: .semibold)
-                                .foregroundStyle(expanded ? Color.primary : mint)
-                                .lineLimit(expanded ? nil : 2)
+                                .boardFont(expanded ? 18 : BoardText.body, weight: .semibold)
+                                .foregroundStyle(.primary)
+                                .lineLimit(expanded ? nil : 3)
                                 .fixedSize(horizontal: false, vertical: true)
                             if !expanded && !caption.isEmpty {
-                                Text(rtl(caption)).boardFont(9.5).foregroundStyle(.secondary).lineLimit(1)
+                                Text(rtl(caption)).boardFont(BoardText.caption)
+                                    .foregroundStyle(BoardPalette.text.opacity(0.82)).lineLimit(2)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                            .boardFont(9, weight: .semibold).foregroundStyle(.secondary).accessibilityHidden(true)
+                            .boardIconFont(9, weight: .semibold).foregroundStyle(.secondary).accessibilityHidden(true)
                     }.frame(minHeight: 28, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain).boardControlFocus()
                     .accessibilityLabel(title).accessibilityValue(expanded ? "מורחבת" : "מכווצת")
@@ -832,7 +906,7 @@ private struct NewsDisclosure<Actions: View>: View {
             }
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    if !source.isEmpty { Text(rtl(source)).boardFont(10).foregroundStyle(.secondary) }
+                    if !source.isEmpty { Text(rtl(source)).boardFont(BoardText.caption).foregroundStyle(.secondary) }
                     if let image {
                         Color.clear.frame(height: 118)
                             .overlay { Image(nsImage: image).resizable().scaledToFill() }
@@ -843,7 +917,7 @@ private struct NewsDisclosure<Actions: View>: View {
                         Text("תקציר המקור אינו זמין").boardFont(11).foregroundStyle(.secondary)
                     } else {
                         let hebrew = detail.range(of: #"[\u0590-\u05FF]"#, options: .regularExpression) != nil
-                        Text(hebrew ? rtl(detail) : detail).font(.body).lineSpacing(2)
+                        Text(hebrew ? rtl(detail) : detail).boardFont(BoardText.body).lineSpacing(2)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                             .environment(\.layoutDirection, hebrew ? .rightToLeft : .leftToRight)
@@ -853,10 +927,13 @@ private struct NewsDisclosure<Actions: View>: View {
                 HStack {
                     if let sourceURL = safeURL(url.absoluteString) {
                         Link(destination: sourceURL) {
-                            Label("לכתבה במקור", systemImage: "arrow.up.right.square")
-                                .boardFont(11, weight: .medium).foregroundStyle(mint)
+                            Label {
+                                Text("לכתבה במקור").boardFont(BoardText.caption, weight: .medium)
+                            } icon: {
+                                Image(systemName: "arrow.up.right.square").boardIconFont(BoardText.caption, weight: .medium)
+                            }.foregroundStyle(boardAccent)
                                 .padding(.horizontal, 9).frame(minHeight: 28).contentShape(Rectangle())
-                                .background(mint.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
+                                .background(boardAccent.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
                         }.buttonStyle(.plain).boardControlFocus().help("פתיחת הכתבה בדפדפן")
                     }
                     Spacer(minLength: 0)
@@ -888,13 +965,15 @@ private struct NewsDisclosure<Actions: View>: View {
     }
 }
 
-private struct ScrollDuringTaskDrag: NSViewRepresentable {
+struct ScrollDuringTaskDrag: NSViewRepresentable {
     let active: Bool
+    var insideCategory = false
     let scrolled: (CGFloat) -> Void
 
     final class Probe: NSView {
         private var timer: Timer?
         var scrolled: ((CGFloat) -> Void)?
+        var insideCategory = false
 
         func track(_ active: Bool) {
             if !active { timer?.invalidate(); timer = nil; return }
@@ -911,6 +990,7 @@ private struct ScrollDuringTaskDrag: NSViewRepresentable {
             let clip = scroll.contentView
             let size = clip.bounds.size
             let cursor = clip.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+            if insideCategory && !clip.visibleRect.contains(cursor) { return }
             let y = clip.isFlipped ? cursor.y - clip.bounds.minY : clip.bounds.maxY - cursor.y
             guard cursor.x >= clip.bounds.minX, cursor.x <= clip.bounds.maxX, y >= -14, y <= size.height + 14 else { return }
             let margin = min(48.0, size.height / 3)
@@ -929,16 +1009,22 @@ private struct ScrollDuringTaskDrag: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> Probe { Probe() }
-    func updateNSView(_ probe: Probe, context: Context) { probe.scrolled = scrolled; probe.track(active) }
+    func updateNSView(_ probe: Probe, context: Context) {
+        probe.insideCategory = insideCategory
+        probe.scrolled = scrolled
+        probe.track(active)
+    }
     static func dismantleNSView(_ probe: Probe, coordinator: ()) { probe.track(false) }
 }
 
 struct CompactBoard: View {
     @EnvironmentObject private var drafts: DraftStore
-    @EnvironmentObject private var undo: BoardUndo
+    @EnvironmentObject private var boardUndo: BoardUndo
     let countdown:CountdownStore
+    @State private var countdownExpanded = false
     @ObservedObject var store: BoardStore
     @ObservedObject var layout: LayoutStore
+    @ObservedObject var savedNews: SavedNewsStore
     @ObservedObject var edits: LocalEditStore
     @State private var dragging: String?
     @State private var draggingList: String?
@@ -957,18 +1043,28 @@ struct CompactBoard: View {
     @State private var lastTaskFocus: TaskFocusID?
     @State private var focusBeforeSearch: TaskFocusID?
     @State private var contentWidth: CGFloat = 420
+    @State private var scrollHeight = boardBaseHeight
     @State private var taskFocusOrder: [TaskFocusID] = []
     @State private var taskAddRequest: TaskAddRequest?
     @State private var openNewsDetail:URL?
-    @State private var generalNewsSelected=false
+    @State private var newsTabID: String?
+    @State private var newCategory: NewCategory?
+    @State private var taskListToRemove: PageTaskList?
+    @State private var showHiddenTaskLists = false
     @State private var searchHovered=false
     @State private var collapseHovered=false
     var density: BoardDensity { layout.model.density ?? .compact }
     var searchFooter:some View {
         HStack(spacing:6) {
             searchField
+            if edits.writeFailed || layout.writeFailed || drafts.writeFailed ||
+                layout.hasSharedPreferenceConflicts || boardUndo.failure != nil {
+                ToolButton(symbol: "exclamationmark.circle", help: "Saving and Sync", active: false) {
+                    delegate?.showFooterSavingStatus()
+                }.boardControlFocus()
+            }
             if searchHovered {
-                ToolButton(symbol:"gearshape",help:"הגדרות הווידג׳ט",active:false) { delegate?.showFooterSettings() }
+                ToolButton(symbol:"gearshape",help:"Settings",active:false) { delegate?.showFooterSettings() }
             } else { Color.clear.frame(width:23,height:25).allowsHitTesting(false).accessibilityHidden(true) }
         }.padding(.horizontal,8).padding(.top,4).padding(.bottom,8)
             .contentShape(Rectangle()).background { HoverProbe { searchHovered=$0 } }.occupiedRegion()
@@ -976,9 +1072,9 @@ struct CompactBoard: View {
     var taskSearch:String { taskQuery.trimmingCharacters(in:.whitespacesAndNewlines) }
     var searchField:some View {
         HStack(spacing:6) {
-            Image(systemName:"magnifyingglass").boardFont(10).foregroundStyle(.secondary)
-            TextField("",text:$taskQuery).textFieldStyle(.plain).font(.system(size:11))
-                .multilineTextAlignment(.trailing).environment(\.layoutDirection,.leftToRight).help("חיפוש בכל המשימות").accessibilityLabel("חיפוש בכל המשימות")
+            Image(systemName:"magnifyingglass").boardIconFont(10).foregroundStyle(.secondary)
+            TextField("",text:$taskQuery).textFieldStyle(.plain).boardFont(BoardText.body)
+                .multilineTextAlignment(.leading).help("חיפוש בכל המשימות").accessibilityLabel("חיפוש בכל המשימות")
                 .focused($keyboardFocus, equals: .search)
                 .onSubmit { focusFirstTask() }
                 .onKeyPress(.downArrow) { focusFirstTask(); return .handled }
@@ -988,11 +1084,11 @@ struct CompactBoard: View {
                     return .ignored
                 }
             if !taskQuery.isEmpty {
-                Button { taskQuery="" } label: { Image(systemName:"xmark.circle.fill").boardFont(10) }
+                Button { taskQuery="" } label: { Image(systemName:"xmark.circle.fill").boardIconFont(10) }
                     .buttonStyle(.plain).help("ניקוי החיפוש").accessibilityLabel("ניקוי החיפוש")
             }
         }.padding(8).background(Color.white.opacity(0.055),in:RoundedRectangle(cornerRadius:8))
-            .overlay { if keyboardFocus == .search { RoundedRectangle(cornerRadius:8).strokeBorder(mint,lineWidth:1.5).allowsHitTesting(false) } }
+            .overlay { if keyboardFocus == .search { RoundedRectangle(cornerRadius:8).strokeBorder(boardAccent,lineWidth:1.5).allowsHitTesting(false) } }
             .occupiedRegion()
     }
     func focusFirstTask() {
@@ -1023,8 +1119,8 @@ struct CompactBoard: View {
     }
 
     func addTaskFromKeyboard() {
-        guard let lists = store.snapshot?.taskLists, !lists.isEmpty else { return }
-        let available = layout.model.visibleTaskLists(lists.map(\.id))
+        guard let snapshot = store.snapshot, let lists = snapshot.taskLists else { return }
+        let available = layout.model.visibleTaskLists(edits.lists(lists, revision: snapshot.revision).map(\.id))
         let preferred = keyboardFocus?.listID ?? lastTaskFocus?.listID
         guard let target = preferred.flatMap({ available.contains($0) ? $0 : nil }) ?? available.first else { return }
         taskQuery = ""
@@ -1034,7 +1130,6 @@ struct CompactBoard: View {
         taskQuery = ""
         taskAddRequest = TaskAddRequest(listID:listID,afterID:afterID)
     }
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var delegate: AppDelegate? { NSApp.delegate as? AppDelegate }
     func provider(_ value: String) -> NSItemProvider { dragging = value; delegate?.recordInteraction("drag-start:"+value); return NSItemProvider(object:value as NSString) }
     func moveBefore(_ groupID: String?) -> Bool {
@@ -1162,18 +1257,22 @@ struct CompactBoard: View {
 
     @ViewBuilder func card(_ id: String, snapshot: Snapshot, compressed: Bool = false) -> some View {
         if let column = snapshot.columns.first(where: { $0.id == id }) {
-            if id=="tasks", let lists=snapshot.taskLists,!lists.isEmpty {
+            if id=="tasks", let source=snapshot.taskLists {
+                let lists = edits.lists(source, revision: snapshot.revision)
                 let allLists = layout.model.visibleTaskLists(lists.map(\.id))
                 VStack(spacing:density.spacing(7,12)) {
+                    if taskSearch.isEmpty { taskCategoryControls(lists) }
                     ForEach(allLists,id:\.self) { listID in
-                        PageTasksCard(column:column,snapshot:snapshot,layout:layout,edits:edits,listDrag:{ value,finished in
+                        PageTasksCard(snapshot:snapshot,layout:layout,edits:edits,listDrag:{ value,finished in
                             moveTaskList(listID,value:value,finished:finished,available:lists.map(\.id))
                         },dragTask:{ task,list,value,finished in
                             handleDrag(task, from: list, value: value, finished: finished)
                         },cancelDrag: cancelTaskDrag, draggingTask: draggedTask,
                           drop: taskDrop?.listID == listID ? taskDrop : nil, revealDrop: revealTaskDrop,
                           currentSnapshot:{ [weak store] in store?.snapshot },
-                        detach:{ layout.update { $0.move(id,before:nil) } },listID:listID,search:taskSearch,addRequest:taskAddRequest,addSibling:requestSibling)
+                        detach:{ layout.update { $0.move(id,before:nil) } },listID:listID,search:taskSearch,addRequest:taskAddRequest,
+                        addSibling:requestSibling,removeList:{ taskListToRemove = $0 })
+                        .id("list:"+listID)
                         .background {
                             GeometryReader { g in
                                 Color.clear.preference(key:DirectDragFrames.self,value:[listID:g.frame(in:.named("widget-task-lists"))])
@@ -1181,24 +1280,86 @@ struct CompactBoard: View {
                         }
                         .overlay(alignment:listDrop?.after==true ? .bottom:.top) {
                             if listDrop?.id==listID && draggingList != listID {
-                                Rectangle().fill(mint).frame(height:1.5).allowsHitTesting(false)
+                                Rectangle().fill(boardAccent).frame(height:1.5).allowsHitTesting(false)
                             }
                         }
                         .overlay {
                             if taskDrop?.listID == listID && taskDrop?.relation == .list {
-                                RoundedRectangle(cornerRadius:12).strokeBorder(mint,lineWidth:1.5)
+                                RoundedRectangle(cornerRadius:12).strokeBorder(boardAccent,lineWidth:1.5)
                                     .allowsHitTesting(false).accessibilityHidden(true)
                             }
                         }
                     }
                 }.coordinateSpace(name:"widget-task-lists")
                  .onPreferenceChange(DirectDragFrames.self) { measuredLists=$0 }
-                 .onPreferenceChange(TaskRowFrames.self) { taskRows = $0 }
+                 .onPreferenceChange(TaskRowFrames.self) { frames in
+                     taskRows = frames
+                     if dragMotion.source != nil { updateTaskDrop() }
+                 }
                  .onDrop(of:[UTType.plainText],isTargeted:nil) { _ in target(id) }
             } else {
                 CompactCard(column:column,revision:snapshot.revision,edits:edits,draggable:{ provider(id) },detach:{ layout.update { $0.move(id,before:nil) } },compressed:compressed,folded:layout.model.isPaneCollapsed("column:"+id),toggleFold:{ layout.update { $0.togglePane("column:"+id) } })
                     .onDrop(of:[UTType.plainText],isTargeted:nil) { _ in target(id) }
             }
+        }
+    }
+    private func taskCategoryControls(_ lists: [PageTaskList]) -> some View {
+        let hidden = lists.filter { layout.model.hiddenTaskListIDs?.contains($0.id) == true }
+        return HStack(spacing: 8) {
+            Rectangle().fill(BoardPalette.border).frame(height: 1)
+                .frame(maxWidth: .infinity).accessibilityHidden(true)
+            if !hidden.isEmpty {
+                ToolButton(symbol: "arrow.uturn.backward", help: "החזרת רשימות מוסתרות", active: false) {
+                    showHiddenTaskLists = true
+                }
+                .boardControlFocus()
+                .sheet(isPresented: $showHiddenTaskLists) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("רשימות מוסתרות").font(.headline)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(hidden) { list in
+                                    Button("החזר את ״\(list.title)״") {
+                                        if layout.update({ $0.setTaskListHidden(list.id, hidden: false) }) {
+                                            showHiddenTaskLists = false
+                                        }
+                                    }.frame(minHeight: 25)
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(height: min(CGFloat(hidden.count) * 32, 192))
+                        Button("סגירה") { showHiddenTaskLists = false }.keyboardShortcut(.cancelAction)
+                    }
+                    .padding(16).frame(width: 315).environment(\.layoutDirection, .rightToLeft)
+                }
+            }
+            ToolButton(symbol: "plus", help: "הוספת רשימת משימות", active: true) { newCategory = .tasks }
+                .boardControlFocus()
+        }.padding(.horizontal, 8)
+    }
+
+    private func canDeleteTaskList(_ list: PageTaskList) -> Bool {
+        guard let snapshot = store.snapshot, !drafts.hasListDraft(list.id) else { return false }
+        return edits.canDeleteList(list, snapshot: snapshot)
+    }
+
+    private func saveCategory(_ kind: NewCategory, title: String, keyword: String) -> String? {
+        switch kind {
+        case .tasks:
+            guard let snapshot = store.snapshot else { return "רשימות המשימות עדיין לא זמינות לסנכרון." }
+            return edits.addTaskList(named: title, snapshot: snapshot) ? nil : edits.error ?? "הרשימה לא נשמרה."
+        case .news:
+            guard !title.isEmpty, title.count <= 60, !keyword.isEmpty, keyword.count <= 120 else {
+                return "יש להזין שם ומילת חיפוש קצרים."
+            }
+            guard !layout.model.newsTabs.contains(where: { $0.title.localizedCaseInsensitiveCompare(title) == .orderedSame }) else {
+                return "כבר קיימת כרטיסייה בשם הזה."
+            }
+            let category = NewsCategory(id: UUID().uuidString, title: title, keyword: keyword)
+            guard layout.update({ $0.newsCategories = $0.newsTabs + [category] }) else {
+                return "הכרטיסייה לא נשמרה."
+            }
+            selectNewsTab(category)
+            return nil
         }
     }
     @ViewBuilder func groupView(_ group: ColumnGroup, snapshot: Snapshot) -> some View {
@@ -1225,7 +1386,7 @@ struct CompactBoard: View {
                             }.frame(maxWidth:.infinity,alignment:.leading)
                         }.scrollIndicators(.hidden).frame(height:23)
                     } else { Spacer(minLength:0) }
-                    Image(systemName:"line.3.horizontal").boardFont(9,weight:.medium).foregroundStyle(.secondary)
+                    Image(systemName:"line.3.horizontal").boardIconFont(9,weight:.medium).foregroundStyle(.secondary)
                         .frame(width:24,height:23).contentShape(Rectangle())
                         .onDrag { provider("group:"+group.id) }
                         .help("גרירת הקבוצה").accessibilityLabel("גרירת הקבוצה")
@@ -1248,26 +1409,43 @@ struct CompactBoard: View {
         let symbol = positive ? (liked ? "hand.thumbsup.fill" : "hand.thumbsup") : "hand.thumbsdown"
         let label = positive ? "אהבתי" : "לא אהבתי"
         return Button { store.rateNews(story, positive: positive) } label: {
-            Image(systemName: symbol).boardFont(10, weight: .medium)
+            Image(systemName: symbol).boardIconFont(10, weight: .medium)
                 .frame(width: 24, height: 22).contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundStyle(liked ? mint : Color.secondary)
+        }.buttonStyle(.plain).foregroundStyle(liked ? boardAccent : Color.secondary)
             .boardControlFocus()
             .help(positive ? "אהבתי · הצגת עוד כתבות כאלה" : "לא אהבתי · החלפת הידיעה")
             .accessibilityLabel(label + " — " + story.visibleTitle)
             .accessibilityAddTraits(liked ? .isSelected : [])
     }
+    func saveArticleButton(url: URL, title: String, source: String, section: SavedNewsSection) -> some View {
+        let saved = savedNews.contains(url)
+        let label = saved ? "הסרה מהשמורות" : "שמירת כתבה"
+        return Button {
+            savedNews.toggle(url: url, title: title, source: source, section: section)
+        } label: {
+            Image(systemName: saved ? "star.fill" : "star").boardIconFont(11, weight: .medium)
+                .foregroundStyle(saved ? Color.yellow : Color.secondary)
+                .frame(width: 24, height: 22).contentShape(Rectangle())
+        }.buttonStyle(.plain).boardControlFocus()
+            .disabled(!savedNews.readable || SavedArticle.canonicalURL(url) == nil)
+            .help(label).accessibilityLabel(label + " — " + title)
+            .accessibilityAddTraits(saved ? .isSelected : [])
+    }
     @ViewBuilder func newsLine(_ story:DailyNews.Story, prominent:Bool) -> some View {
         let expanded = openNewsDetail == story.url
+        let source = story.url.host() ?? ""
         NewsDisclosure(title:story.visibleTitle,caption:story.detail,source:story.url.host() ?? "",detail:story.detail,url:story.url,
                        image:prominent ? store.sourceImage(for: story.url, proposed: story.imageURL) : nil,expanded:expanded,
                        toggle:{ openNewsDetail=expanded ? nil:story.url }) {
             if expanded {
                 HStack(spacing: 2) {
+                    saveArticleButton(url: story.url, title: story.visibleTitle, source: source, section: .ai)
                     newsRatingButton(story, positive: true)
                     newsRatingButton(story, positive: false)
                 }
             } else {
                 VStack(spacing: 0) {
+                    saveArticleButton(url: story.url, title: story.visibleTitle, source: source, section: .ai)
                     newsRatingButton(story, positive: true)
                     newsRatingButton(story, positive: false)
                 }
@@ -1278,84 +1456,102 @@ struct CompactBoard: View {
             if let source = safeURL(story.url.absoluteString) { Link("לכתבה במקור",destination:source) }
         }
     }
-    func marketLabel(_ symbol:String,quote:MarketQuotes.Quote?,currency:String,digits:Int,source:String) -> some View {
-        let formatter=NumberFormatter()
-        formatter.locale=Locale(identifier:"en_US")
-        formatter.numberStyle = .decimal
-        formatter.minimumFractionDigits=digits; formatter.maximumFractionDigits=digits
-        let amount=quote.flatMap { formatter.string(from:NSNumber(value:$0.value)) }.map{currency+$0} ?? "—"
-        let timestamp=quote.flatMap { q -> Date? in
-            let f=ISO8601DateFormatter()
-            f.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
-            return f.date(from:q.asOf) ?? ISO8601DateFormatter().date(from:q.asOf)
-        }
-        let visible=(timestamp.map{ Date().timeIntervalSince($0)>((currency=="$") ? 3600:432000) } ?? false) ? amount+"*" : amount
-        return HStack(spacing:4) {
-            Image(systemName:symbol).boardFont(10,weight:.medium).foregroundStyle(.secondary)
-            Text("\u{2066}"+visible+"\u{2069}").boardFont(10,weight:.semibold).monospacedDigit().foregroundStyle(mint)
-        }.lineLimit(1).minimumScaleFactor(0.72).help(source+(timestamp.map{" · "+dateText($0)} ?? " · אין נתון מאומת"))
-         .accessibilityElement(children:.combine)
-    }
-    var marketStrip:some View {
-        HStack(spacing:8) {
-            marketLabel("dollarsign.circle",quote:store.market?.usdIls,currency:"₪",digits:2,source:"בנק ישראל · תאריך השער היציג")
-            Spacer(minLength:0)
-            marketLabel("bitcoinsign.circle",quote:store.market?.btcUsd,currency:"$",digits:0,source:"קוינבייס · מחיר ספוט אחרון שנקלט")
-        }.padding(.horizontal,9).padding(.vertical,5).frame(maxWidth:.infinity,alignment:.leading)
-    }
     @ViewBuilder func generalNewsGroup(_ title:String,id:String,articles:[GeneralNews.Article],illustrated:Bool=false) -> some View {
         let folded=layout.model.isPaneCollapsed(id)
         SectionFoldButton(title:title,folded:folded) { layout.update { $0.togglePane(id) } }
         if !folded {
             if articles.isEmpty {
-                Text("ממתינה לכותרות מהמקור").boardFont(9.5).foregroundStyle(.secondary)
+                Text("ממתינה לכותרות מהמקור").boardFont(BoardText.caption).foregroundStyle(.secondary)
             }
             ForEach(articles) { article in
-                let expanded = openNewsDetail == article.url
-                let date = expanded ? ISO8601DateFormatter().date(from:article.publishedAt):nil
-                let source = article.source + (date.map { " · " + dateText($0) } ?? "")
-                NewsDisclosure(title:article.title,caption:article.source,source:source,detail:article.summary ?? "",url:article.url,
-                               image:illustrated ? store.sourceImage(for: article.url, proposed: article.imageURL) : nil,expanded:expanded,
-                               toggle:{ openNewsDetail=expanded ? nil:article.url }) { EmptyView() }
-                    .id(article.url)
+                generalNewsLine(article, illustrated: illustrated)
             }
         }
     }
-    func newsTab(symbol:String,label:String,general:Bool) -> some View {
-        Button {
-            if generalNewsSelected != general { openNewsDetail=nil }
-            generalNewsSelected=general
-            if layout.model.isPaneCollapsed("news") { layout.update { $0.togglePane("news") } }
+    private func generalNewsLine(_ article: GeneralNews.Article, illustrated: Bool) -> some View {
+        let expanded = openNewsDetail == article.url
+        let date = expanded ? ISO8601DateFormatter().date(from:article.publishedAt):nil
+        let source = article.source + (date.map { " · " + dateText($0) } ?? "")
+        return NewsDisclosure(title:article.title,caption:article.source,source:source,detail:article.summary ?? "",url:article.url,
+                              image:illustrated ? store.sourceImage(for: article.url, proposed: article.imageURL) : nil,expanded:expanded,
+                              toggle:{ openNewsDetail=expanded ? nil:article.url }) {
+            saveArticleButton(url: article.url, title: article.title, source: article.source, section: .world)
+        }.id(article.url)
+    }
+    private var selectedNewsTab: NewsCategory? {
+        layout.model.newsTabs.first(where: { $0.id == newsTabID }) ?? layout.model.newsTabs.first
+    }
+    private func selectNewsTab(_ category: NewsCategory) {
+        if selectedNewsTab?.id != category.id { openNewsDetail = nil }
+        newsTabID = category.id
+        if layout.model.isPaneCollapsed("news") { layout.update { $0.togglePane("news") } }
+    }
+    private func removeNewsTab(_ category: NewsCategory) {
+        if selectedNewsTab?.id == category.id { openNewsDetail = nil }
+        layout.update { $0.newsCategories = $0.newsTabs.filter { $0.id != category.id } }
+    }
+    private func newsTab(_ category: NewsCategory) -> some View {
+        let selected = selectedNewsTab?.id == category.id
+        return Button {
+            selectNewsTab(category)
         } label: {
-            Image(systemName:symbol).boardFont(13,weight:.medium)
-                .foregroundStyle(generalNewsSelected==general ? mint:Color.secondary)
-                .frame(width:34,height:27).contentShape(Rectangle())
-                .background(Color.white.opacity(generalNewsSelected==general ? 0.12:0.035),in:RoundedRectangle(cornerRadius:8))
-        }.buttonStyle(.plain).help(label).accessibilityLabel(label)
-            .accessibilityAddTraits(generalNewsSelected==general ? .isSelected:[])
+            Group {
+                if category.id == NewsCategory.ai.id {
+                    Image(systemName:"cpu").boardIconFont(13,weight:.medium).frame(width:34)
+                } else if category.id == NewsCategory.world.id {
+                    Image(systemName:"globe").boardIconFont(13,weight:.medium).frame(width:34)
+                } else {
+                    Text(rtl(category.title)).boardFont(BoardText.caption,weight:.semibold).lineLimit(1)
+                        .padding(.horizontal,8).frame(maxWidth:125)
+                }
+            }.foregroundStyle(selected ? boardAccent:Color.secondary)
+                .frame(height:27).contentShape(Rectangle())
+                .background(Color.white.opacity(selected ? 0.12:0.035),in:RoundedRectangle(cornerRadius:8))
+        }.buttonStyle(.plain).help(category.title).accessibilityLabel(category.title)
+            .accessibilityAddTraits(selected ? .isSelected:[])
             .boardControlFocus()
+            .contextMenu { Button("הסרת הכרטיסייה", role: .destructive) { removeNewsTab(category) } }
+    }
+    @ViewBuilder private func customNews(_ keyword: String) -> some View {
+        let stories = store.newsRows.active.filter {
+            store.newsChoices.rating(for: $0.url) != false &&
+            ($0.visibleTitle.localizedStandardContains(keyword) || $0.detail.localizedStandardContains(keyword))
+        }
+        let general = (store.generalNews?.israel ?? []) + (store.generalNews?.world ?? [])
+        var seen = Set(stories.map(\.url))
+        let articles = general.filter {
+            ($0.title.localizedStandardContains(keyword) || $0.summary?.localizedStandardContains(keyword) == true) &&
+            seen.insert($0.url).inserted
+        }
+        if stories.isEmpty && articles.isEmpty {
+            Text("אין כרגע ידיעות שמתאימות ל״\(keyword)״").boardFont(BoardText.caption).foregroundStyle(.secondary)
+        }
+        ForEach(stories, id: \.url) { newsLine($0, prominent: false) }
+        ForEach(articles) { generalNewsLine($0, illustrated: false) }
     }
     var newsCard: some View {
         let folded=layout.model.isPaneCollapsed("news")
         let rows=store.newsRows
         return VStack(alignment:.leading,spacing:density.spacing(8,12)) {
             HStack(spacing:6) {
-                newsTab(symbol:"cpu",label:"חדשות AI",general:false)
-                newsTab(symbol:"globe",label:"חדשות ישראל והעולם",general:true)
                 SectionFoldButton(title:"חדשות",folded:folded) { layout.update { $0.togglePane("news") } }
+                    .fixedSize()
+                    .contextMenu { newsCategoryActions }
+                ScrollView(.horizontal) {
+                    HStack(spacing:6) { ForEach(layout.model.newsTabs) { newsTab($0) } }
+                }.scrollIndicators(.hidden).frame(height:30)
             }
-            if !folded && generalNewsSelected {
+            if !folded && selectedNewsTab?.id == NewsCategory.world.id {
                 generalNewsGroup("ישראל · טק ופיננסים",id:"news:israel",articles:store.generalNews?.israel ?? [],illustrated:true)
                 Divider().opacity(0.55)
                 generalNewsGroup("מהעולם",id:"news:world",articles:store.generalNews?.world ?? [])
-            } else if !folded {
+            } else if !folded && selectedNewsTab?.id == NewsCategory.ai.id {
                     VStack(alignment:.leading,spacing:density.spacing(8,13)) {
                         if rows.active.isEmpty {
                             Text(store.news==nil ? "מחכה לעדכון הראשון.":"אין ידיעה משמעותית חדשה היום.").boardFont(10).foregroundStyle(.secondary)
                         }
                         ForEach(Array(rows.active.enumerated()),id:\.element.url) { index,story in
                             if store.newsChoices.rating(for: story.url) != false {
-                                if index==3 { Divider().opacity(0.55) }
                                 newsLine(story,prominent:index<3)
                             }
                         }
@@ -1366,47 +1562,47 @@ struct CompactBoard: View {
                             Text("הדירוג לא נשמר. אפשר לנסות שוב.").boardFont(9.5).foregroundStyle(.orange)
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
+            } else if !folded, let keyword = selectedNewsTab?.keyword {
+                customNews(keyword)
             }
         }.padding(density.spacing(11,14)).frame(maxWidth:.infinity,alignment:.leading)
             .frame(minHeight:39,alignment:.topLeading)
             .background(Color.white.opacity(0.055),in:RoundedRectangle(cornerRadius:12)).occupiedRegion()
     }
+    @ViewBuilder private var newsCategoryActions: some View {
+        Button("הוספת כרטיסייה…") { newCategory = .news }
+        if let selectedNewsTab {
+            Button("הסרת ״\(selectedNewsTab.title)״", role: .destructive) { removeNewsTab(selectedNewsTab) }
+        }
+        ForEach(NewsCategory.defaults.filter { !layout.model.newsTabs.contains($0) }) { category in
+            Button("החזרת ״\(category.title)״") {
+                if layout.update({ $0.newsCategories = $0.newsTabs + [category] }) { selectNewsTab(category) }
+            }
+        }
+    }
     var body: some View {
         VStack(spacing:0) {
-            CountdownBar(timer:countdown).padding(.horizontal,8).padding(.top,6)
-            if let notice = layout.sharedPreferenceNotice {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(notice).boardFont(9.5).foregroundStyle(.orange)
-                    if layout.hasSharedPreferenceConflicts {
-                        HStack {
-                            Button("שתף את ההעדפות שלי") {
-                                layout.chooseSharedPreferences(keepLocal: true, snapshot: store.snapshot,
-                                                               editing: drafts.hasUnfinishedEditing)
-                            }
-                            Button("קבל את ההעדפות המשותפות") {
-                                layout.chooseSharedPreferences(keepLocal: false, snapshot: store.snapshot,
-                                                               editing: drafts.hasUnfinishedEditing)
-                            }
-                        }.buttonStyle(.bordered).disabled(drafts.hasUnfinishedEditing)
-                    }
-                }.padding(8).frame(maxWidth: .infinity, alignment: .leading).occupiedRegion()
-            }
-            if edits.writeFailed || layout.writeFailed {
-                HStack {
-                    Text("השמירה המקומית ממתינה לניסיון נוסף")
-                    Button("נסה שוב") { edits.flush(); layout.retry() }
-                }.boardFont(10).foregroundStyle(.orange).padding(6)
-            }
-            if let failure = undo.failure {
-                Text(failure).boardFont(9.5).foregroundStyle(.orange).padding(6)
-            }
-            if !drafts.available.isEmpty || drafts.writeFailed {
+            VStack(spacing: 6) {
+                MarketTicker(quotes: store.market) {
+                    CountdownButton(timer: countdown, expanded: countdownExpanded) { countdownExpanded.toggle() }
+                }
+                if countdownExpanded {
+                    CountdownControls(timer: countdown)
+                }
+                WeatherLine(place: layout.model.selectedWeatherPlace)
+            }.padding(.horizontal,8).padding(.top,6).occupiedRegion()
+                .onKeyPress(.escape) {
+                    guard countdownExpanded else { return .ignored }
+                    countdownExpanded = false
+                    return .handled
+                }
+            if !drafts.available.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     if let first = drafts.available.first {
                         if drafts.available.count == 1 {
                             Button { delegate?.openSavedDraft(first) } label: {
                                 Label("המשך טיוטה", systemImage: "doc.text")
-                            }.buttonStyle(.plain).foregroundStyle(mint).frame(minHeight: 24)
+                            }.buttonStyle(.plain).foregroundStyle(boardAccent).frame(minHeight: 24)
                         } else {
                             Menu("טיוטות לשחזור (\(drafts.available.count))") {
                                 ForEach(drafts.available) { draft in
@@ -1414,9 +1610,6 @@ struct CompactBoard: View {
                                 }
                             }
                         }
-                    }
-                    if drafts.writeFailed {
-                        Text("שמירת טיוטות במק אינה זמינה כרגע").boardFont(9.5).foregroundStyle(.orange)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                  .padding(.horizontal, 10).padding(.top, 4).occupiedRegion()
@@ -1426,7 +1619,6 @@ struct CompactBoard: View {
                 VStack(spacing:density.spacing(8,12)) {
                     if let snapshot = store.snapshot {
                         if taskSearch.isEmpty {
-                            marketStrip
                             newsCard
                             PinnedTasksCard(snapshot:snapshot,layout:layout,edits:edits,addSibling:requestSibling)
                         }
@@ -1442,11 +1634,12 @@ struct CompactBoard: View {
                 }.frame(maxWidth:.infinity,alignment:.topLeading).padding(8)
                     .background { ScrollDuringTaskDrag(active: draggedTask != nil || draggingList != nil, scrolled: taskDragScrolled) }
             }.scrollIndicators(.visible)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { scrollHeight = $0 }
             .onChange(of: revealTaskDrop) { _, request in
                 guard let request else { return }
                 DispatchQueue.main.async {
                     let focus = TaskFocusID.row(request.pin)
-                    scroll.scrollTo(focus)
+                    scroll.scrollTo("list:"+request.pin.listID)
                     keyboardFocus = focus
                 }
             }
@@ -1455,11 +1648,13 @@ struct CompactBoard: View {
                 lastTaskFocus = next
                 if next == .search {
                     if let oldFocus, oldFocus != .search { focusBeforeSearch = oldFocus }
+                } else if case .row(let pin) = next {
+                    scroll.scrollTo("list:"+pin.listID)
                 } else { scroll.scrollTo(next) }
             }
             .onChange(of:taskAddRequest) { _,request in
-                guard let request,request.afterID != nil else { return }
-                DispatchQueue.main.async { scroll.scrollTo(request.id.uuidString) }
+                guard let request else { return }
+                DispatchQueue.main.async { scroll.scrollTo("list:"+request.listID) }
             }
             .onChange(of:openNewsDetail) { _,url in
                 guard let url else { return }
@@ -1469,7 +1664,9 @@ struct CompactBoard: View {
             searchFooter
         }.environment(\.boardScale,1.0)
         .environment(\.boardDensity, density)
+        .environment(\.boardTextSize, layout.model.boardTextSize)
         .environment(\.boardContentWidth, contentWidth)
+        .environment(\.boardScrollHeight, scrollHeight)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
         .environment(\.taskKeyboard, TaskKeyboardNavigation(focus: $keyboardFocus, lastFocused: lastTaskFocus,
                                                             move: moveKeyboardFocus, editingSearch: !taskSearch.isEmpty))
@@ -1486,27 +1683,24 @@ struct CompactBoard: View {
         .onReceive(NotificationCenter.default.publisher(for: addTaskSibling)) { notice in
             if let request=notice.object as? TaskAddRequest,let after=request.afterID { requestSibling(listID:request.listID,afterID:after) }
         }
-        .background {
-            if reduceTransparency { Color(red:0.10,green:0.11,blue:0.13) }
-            else { ZStack { NativeMaterial(); Color(red:0.07,green:0.08,blue:0.10).opacity(0.60) } }
+        .foregroundStyle(BoardPalette.text, BoardPalette.secondaryText)
+        .background { BoardMaterial() }
+        .clipShape(RoundedRectangle(cornerRadius: BoardPalette.cornerRadius))
+        .overlay {
+            RoundedRectangle(cornerRadius: BoardPalette.cornerRadius)
+                .strokeBorder(BoardPalette.border, lineWidth: 0.5)
+                .allowsHitTesting(false)
         }
-        .clipShape(RoundedRectangle(cornerRadius:16))
-        .overlay(alignment:.leading) {
-            if layout.model.edgeDockEnabled==true && !isRendering {
-                Color.clear.frame(width:10).contentShape(Rectangle())
-                    .background(alignment:.leading) {
-                        HoverProbe { collapseHovered=$0 }.frame(width:collapseHovered ? 28:10)
+        .ignoresSafeArea(.container, edges: .top)
+        .overlay {
+            if layout.model.edgeDockEnabled == true && !isRendering {
+                ZStack(alignment: .trailing) {
+                    DockEdgeHover { collapseHovered = $0 }.accessibilityHidden(true)
+                    if collapseHovered {
+                        EdgeArrowButton(timer: countdown, opens: false) { delegate?.collapseEdgeFromBoard() }
+                            .occupiedRegion()
                     }
-                    .overlay(alignment:.leading) {
-                        if collapseHovered {
-                            Button { delegate?.collapseEdgeFromBoard() } label: {
-                                Image(systemName:"chevron.right").boardFont(12,weight:.semibold).foregroundStyle(mint)
-                                    .frame(width:28,height:48).background(.regularMaterial,in:RoundedRectangle(cornerRadius:8))
-                            }.buttonStyle(.plain).help("כיווץ לפס הימני").accessibilityLabel("כיווץ לפס הימני")
-                                .occupiedRegion()
-                        }
-                    }
-                    .occupiedRegion()
+                }.environment(\.layoutDirection, .leftToRight)
             }
         }
         .overlayPreferenceValue(OccupiedRegionsKey.self) { regions in
@@ -1515,6 +1709,28 @@ struct CompactBoard: View {
             }
         }
         .environment(\.layoutDirection,.rightToLeft).multilineTextAlignment(.leading).preferredColorScheme(.dark)
+        .sheet(item: $newCategory) { kind in
+            CategoryNameForm(kind: kind) { title, keyword in saveCategory(kind, title: title, keyword: keyword) }
+        }
+        .alert("להסיר את הרשימה?", isPresented: Binding(
+            get: { taskListToRemove != nil }, set: { if !$0 { taskListToRemove = nil } }),
+            presenting: taskListToRemove) { list in
+            Button("הסתרה מהלוח") {
+                if !drafts.hasListDraft(list.id) { layout.update { $0.setTaskListHidden(list.id, hidden: true) } }
+            }
+            if canDeleteTaskList(list) {
+                Button("מחיקה", role: .destructive) {
+                    if let current = store.snapshot, !drafts.hasListDraft(list.id) {
+                        if !edits.deleteTaskList(list, snapshot: current) { edits.error = "הרשימה השתנתה. יש לנסות שוב." }
+                    }
+                }
+            }
+            Button("ביטול", role: .cancel) {}
+        } message: { list in
+            Text(canDeleteTaskList(list)
+                 ? "אפשר למחוק את ״\(list.title)״ מדף המשימות או להסתיר אותה מהלוח."
+                 : "אפשר להסתיר את ״\(list.title)״ ולהחזיר אותה דרך החץ ליד הפלוס. מחיקה זמינה לרשימה ריקה שסיימה להסתנכרן, כשנותרת רשימה נוספת.")
+        }
         .alert("המשימה לא הועברה",isPresented:Binding(
             get:{ taskMoveFailure != nil },set:{ if !$0 { taskMoveFailure=nil } })) {
             Button("אישור",role:.cancel) { taskMoveFailure=nil }
@@ -1538,12 +1754,14 @@ struct CompactBoard: View {
     private let boardUndo = BoardUndo()
     var countdown:CountdownStore!
     var editorWindow:NSPanel?
+    private var savedNewsWindow: NSPanel?
+    private var weatherSearchWindow: NSPanel?
     private var editorDraft: LocalDraft?
     private var edgePanel:NSPanel?
     private var edgeManager:EdgeWindowManager?
     private var dockDisplay:NSNumber?
     private var dockExpanded=false
-    private var dockAnimation: NSPanel?
+    private var dockAnimation: DockTransition?
     private var dockTicker: Timer?
     private var dockAnimationID = UUID()
     private var requestedDockExpansion: Bool?
@@ -1552,6 +1770,9 @@ struct CompactBoard: View {
     private var lastDockTrust=false
     private var lastDockState="off"
     private var openedTilingSettings = false
+    private var appUpdates: AppUpdates?
+    private var loginItemStatus = SMAppService.Status.notRegistered
+    private let windowButtons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
     var dockEnabled:Bool { !previewMode && layout?.model.edgeDockEnabled==true }
     let currentBaseWidth = boardBaseWidth
     var previewMode: Bool { CommandLine.arguments.contains(where: { $0.hasPrefix("--render") || $0 == "--ui-tests" }) }
@@ -1568,11 +1789,30 @@ struct CompactBoard: View {
             previousFrame = NSRect(x:x,y:y,width:w,height:h)
             previousDockExpansion = (saved["edgeDockEnabled"] as? Bool) == true && (saved["dockExpanded"] as? Bool) == true
         }
-        countdown=CountdownStore(url:previewMode ? nil:root.appendingPathComponent("countdown.json"))
-        store = BoardStore(); layout = LayoutStore(url:root.appendingPathComponent(previewMode ? "qa-layout.json":"layout.json"), background: !previewMode); if previewMode {
+        let firstLaunch: Bool
+        if previewMode {
+            firstLaunch = false
+            layout = LayoutStore(url: root.appendingPathComponent("qa-layout.json"), background: false)
             if CommandLine.arguments.contains("--render-live-preview"), let bytes = try? Data(contentsOf:root.appendingPathComponent("layout.json")), let saved = try? JSONDecoder().decode(BoardLayout.self,from:bytes) { layout.model = saved }
             else { layout.model = BoardLayout() }
+        } else {
+            do {
+                let installation = try loadInstalledBoardLayout(in: root)
+                layout = installation.0
+                firstLaunch = installation.1
+                loginItemStatus = SMAppService.mainApp.status
+            } catch {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "לא ניתן לפתוח את תיקיית הנתונים של בצד"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+                NSApp.terminate(nil)
+                return
+            }
         }
+        countdown = CountdownStore(url: previewMode ? nil : root.appendingPathComponent("countdown.json"))
+        store = BoardStore()
         if CommandLine.arguments.contains("--render-live-preview") {
             for filename in ["local-edit-outbox.json","edit-acknowledgements.json"] {
                 if let bytes=try? Data(contentsOf:root.appendingPathComponent(filename)) { try? bytes.write(to:root.appendingPathComponent("qa-"+filename),options:.atomic) }
@@ -1590,18 +1830,21 @@ struct CompactBoard: View {
         edits.currentSnapshot = { [weak store] in store?.snapshot }
         layout.undo = boardUndo
         store.undo = boardUndo
-        if !previewMode && layout.model.normalWindowConfigured != true {
-            layout.update { $0.normalWindowConfigured = true; $0.pinned = false }
-        }
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:currentBaseWidth,height:boardBaseHeight),styleMask:[.titled,.resizable,.closable,.miniaturizable],backing:.buffered,defer:false)
+        window = NSWindow(contentRect:NSRect(x:0,y:0,width:currentBaseWidth,height:boardBaseHeight),styleMask:[.titled,.resizable,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
         window.title = appDisplayName; window.appearance = NSAppearance(named:.darkAqua)
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
-        window.backgroundColor = NSColor(red:0.10,green:0.11,blue:0.13,alpha:1)
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.acceptsMouseMovedEvents = true
-        window.contentView = BoardHostingView(rootView:CompactBoard(countdown:countdown,store:store,layout:layout,edits:edits)
+        window.contentView = BoardHostingView(rootView:CompactBoard(countdown:countdown,store:store,layout:layout,savedNews:store.savedNews,edits:edits)
             .environmentObject(edits).environmentObject(drafts).environmentObject(boardUndo))
+        NotificationCenter.default.addObserver(self, selector: #selector(applyEditorDirection(_:)),
+                                               name: NSControl.textDidBeginEditingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(applyEditorDirection(_:)),
+                                               name: NSText.didBeginEditingNotification, object: nil)
+        for button in windowButtons { window.standardWindowButton(button)?.isHidden = true }
         window.isReleasedWhenClosed = false; window.isMovable = true
         window.hasShadow = true; window.collectionBehavior = [.fullScreenPrimary,.fullScreenAllowsTiling]
         window.delegate = self; applyLimits(); applyPin()
@@ -1616,7 +1859,7 @@ struct CompactBoard: View {
         item.button?.title = appDisplayName; item.button?.toolTip = "\(appDisplayName) · לחיצה להצגה או הסתרה, קליק ימני להגדרות"; item.button?.target = self; item.button?.action = #selector(statusItemPressed(_:))
         item.button?.sendAction(on:[.leftMouseUp,.rightMouseUp])
         let mainMenu = NSMenu(); let appItem = NSMenuItem(); mainMenu.addItem(appItem); let appMenu = NSMenu(); appItem.submenu = appMenu
-        appMenu.addItem(NSMenuItem(title:"סגירת \(appDisplayName)",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"))
+        appMenu.addItem(NSMenuItem(title:"Quit \(appDisplayName)",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"))
         let editItem=NSMenuItem();let editMenu=NSMenu(title:"Edit");editItem.submenu=editMenu;mainMenu.addItem(editItem)
         let undoItem = NSMenuItem(title:"ביטול פעולה",action:#selector(undoLatest),keyEquivalent:"z")
         undoItem.target = self
@@ -1637,7 +1880,7 @@ struct CompactBoard: View {
         let addItem = NSMenuItem(title:"הוספת משימה",action:#selector(addTaskFromMenu),keyEquivalent:"n")
         addItem.target = self
         editMenu.addItem(addItem)
-        let preferences = NSMenuItem(title:"הגדרות הווידג׳ט",action:#selector(openKeyboardSettings),keyEquivalent:",")
+        let preferences = NSMenuItem(title:"Settings…",action:#selector(openKeyboardSettings),keyEquivalent:",")
         preferences.target = self
         appMenu.addItem(preferences)
         for (title,action,key) in [("Cut","cut:","x"),("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] {
@@ -1657,10 +1900,16 @@ struct CompactBoard: View {
             dockDisplay=(window.screen ?? NSScreen.main)?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
             if layout.model.edgeDockWidth==nil { layout.update { $0.edgeDockWidth=Double(window.frame.width) } }
             setupEdgePanel()
-            showEdge(expanded:previousDockExpansion,fitNeighbor:false)
+            showEdge(expanded:firstLaunch || previousDockExpansion,fitNeighbor:false)
             refreshEdgeManager()
             NotificationCenter.default.addObserver(self,selector:#selector(screenGeometryChanged),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         } else { showBoard() }
+        if !previewMode {
+            appUpdates = try? AppUpdates(directory: root.appendingPathComponent("Updates", isDirectory: true)) { [weak self] in
+                guard let self else { return false }
+                return !self.drafts.hasOpenEditor && !self.store.assetEdits.hasOpenEditor
+            }
+        }
         if CommandLine.arguments.contains("--render-preview") || CommandLine.arguments.contains("--render-live-preview") {
             DispatchQueue.main.asyncAfter(deadline:.now()+1.0) { [weak self] in self?.capture("preview-compact.png"); NSApp.terminate(nil) }
         }
@@ -1685,11 +1934,12 @@ struct CompactBoard: View {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard hasUnwrittenChanges else { return .terminateNow }
+        guard window != nil, hasUnwrittenChanges else { return .terminateNow }
         edits.flush()
         store.assetEdits.flush()
         drafts.retry()
         layout.retry()
+        store.savedNews.retry()
         receiptWriter?.retry()
         let deadline = Date().addingTimeInterval(3)
         finishQuitting(sender, before: deadline)
@@ -1697,7 +1947,9 @@ struct CompactBoard: View {
     }
 
     private var hasUnwrittenChanges: Bool {
-        edits.hasUnwrittenEdits || drafts.hasUnwrittenDrafts || layout.hasUnwrittenLayout || store.hasUnwrittenNewsChoices || store.assetEdits.hasUnwrittenChanges
+        edits.hasUnwrittenEdits || drafts.hasUnwrittenDrafts || layout.hasUnwrittenLayout ||
+        store.hasUnwrittenNewsChoices || store.savedNews.hasUnwrittenChanges || store.assetEdits.hasUnwrittenChanges ||
+        receiptWriter?.hasWork == true
     }
 
     private func finishQuitting(_ sender: NSApplication, before deadline: Date) {
@@ -1713,6 +1965,19 @@ struct CompactBoard: View {
         if !window.isVisible { showBoard() }
         NotificationCenter.default.post(name: focusTaskSearch, object: nil)
     }
+    @objc private func applyEditorDirection(_ notification: Notification) {
+        let field = notification.object as? NSControl
+        let editor = (notification.userInfo?["NSFieldEditor"] as? NSTextView)
+            ?? (field?.currentEditor() as? NSTextView) ?? (notification.object as? NSTextView)
+        guard let editor, let owner = editor.window,
+              owner === window || owner.sheetParent === window || owner === weatherSearchWindow || owner === editorWindow else { return }
+        let alignment = editor.alignment == .center ? NSTextAlignment.center : .right
+        if field != nil {
+            editor.useBoardWritingDirection(alignment: alignment)
+        } else if !editor.isFieldEditor {
+            DispatchQueue.main.async { [weak editor] in editor?.useBoardWritingDirection(alignment: alignment) }
+        }
+    }
     @objc private func addTaskFromMenu() {
         if !window.isVisible { showBoard() }
         NotificationCenter.default.post(name: addTaskShortcut, object: nil)
@@ -1722,8 +1987,57 @@ struct CompactBoard: View {
         guard let view = window.contentView else { return }
         settingsMenu().popUp(positioning:nil,at:NSPoint(x:14,y:24),in:view)
     }
+    @objc private func retryLocalSave() {
+        edits.flush()
+        layout.retry()
+        drafts.retry()
+    }
+    @objc private func keepLocalTaskPreferences() {
+        layout.chooseSharedPreferences(keepLocal: true, snapshot: store.snapshot, editing: drafts.hasUnfinishedEditing)
+    }
+    @objc private func acceptSharedTaskPreferences() {
+        layout.chooseSharedPreferences(keepLocal: false, snapshot: store.snapshot, editing: drafts.hasUnfinishedEditing)
+    }
+    private func savingStatusMenu() -> NSMenu? {
+        let menu = NSMenu(title: "מצב שמירה וסנכרון")
+        menu.autoenablesItems = false
+
+        func addStatus(_ title: String, action: Selector? = nil, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.isEnabled = action != nil && enabled
+            menu.addItem(item)
+        }
+
+        if let notice = layout.sharedPreferenceNotice {
+            addStatus(notice)
+            if layout.hasSharedPreferenceConflicts {
+                let canResolve = !drafts.hasUnfinishedEditing
+                addStatus("שתף את ההעדפות שלי", action: #selector(keepLocalTaskPreferences), enabled: canResolve)
+                addStatus("קבל את ההעדפות המשותפות", action: #selector(acceptSharedTaskPreferences), enabled: canResolve)
+            }
+        }
+        if edits.writeFailed || layout.writeFailed {
+            addStatus("השמירה המקומית ממתינה לניסיון נוסף")
+        }
+        if drafts.writeFailed {
+            addStatus("שמירת טיוטות במק אינה זמינה כרגע")
+        }
+        if edits.writeFailed || layout.writeFailed || drafts.writeFailed {
+            addStatus("נסה שוב", action: #selector(retryLocalSave))
+        }
+        if let failure = boardUndo.failure {
+            addStatus(failure)
+        }
+        return menu.items.isEmpty ? nil : menu
+    }
     @objc private func compactDensity() { layout.update { $0.density = .compact } }
     @objc private func spaciousDensity() { layout.update { $0.density = .spacious } }
+    @objc private func setBoardTextSize(_ item: NSMenuItem) {
+        guard let size = BoardTextSize(rawValue: item.tag) else { return }
+        layout.update { $0.textPointSize = size == .regular ? nil : size.rawValue }
+        recordInteraction("text-size")
+    }
     func dockScreen()->NSScreen? {
         NSScreen.screens.first {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)==dockDisplay
@@ -1736,12 +2050,22 @@ struct CompactBoard: View {
     }
     func setupEdgePanel() {
         guard edgePanel==nil else { return }
-        let edge=NSPanel(contentRect:NSRect(x:0,y:0,width:24,height:100),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-        edge.title="פס הווידג׳ט";edge.isReleasedWhenClosed=false;edge.hidesOnDeactivate=false
-        edge.isFloatingPanel=true;edge.level = .floating
-        edge.isOpaque=false;edge.backgroundColor = .clear;edge.hasShadow=false
-        edge.isMovable=false;edge.collectionBehavior=[.canJoinAllSpaces,.ignoresCycle]
-        edge.contentView=NSHostingView(rootView:EdgeTab(timer:countdown,open:{ [weak self] in self?.openEdgeFromTab() }).ignoresSafeArea())
+        let size = EdgeGeometry.buttonSize
+        let edge = NSPanel(contentRect: NSRect(origin: .zero, size: size),
+                           styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        edge.title = "כפתור הווידג׳ט"
+        edge.isReleasedWhenClosed = false
+        edge.hidesOnDeactivate = false
+        edge.isFloatingPanel = true
+        edge.level = .floating
+        edge.isOpaque = false
+        edge.backgroundColor = .clear
+        edge.hasShadow = false
+        edge.isMovable = false
+        edge.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+        edge.contentView = NSHostingView(rootView: EdgeArrowButton(timer: countdown, opens: true) { [weak self] in
+            self?.openEdgeFromTab()
+        }.ignoresSafeArea())
         edgePanel=edge
     }
     func refreshEdgeManager() {
@@ -1794,26 +2118,39 @@ struct CompactBoard: View {
     }
     func animateEdge(expanded: Bool) {
         guard dockEnabled, expanded != (requestedDockExpansion ?? dockExpanded),
-              let initial = dockFrames(expanded: dockExpanded), let destination = dockFrames(expanded: expanded) else { return }
+              let full = dockFrames(expanded: true), let destination = dockFrames(expanded: expanded) else { return }
         let id = UUID()
         dockAnimationID = id
         dockTicker?.invalidate()
         requestedDockExpansion = expanded
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if animate {
-            let proxy = dockAnimation ?? makeDockTransitionPanel(start: initial.dock)
-            let start = proxy.frame
-            dockAnimation = proxy
-            proxy.orderFrontRegardless()
-            window.orderOut(nil)
-            edgePanel?.orderOut(nil)
+            let transition: DockTransition
+            if let existing = dockAnimation {
+                transition = existing
+            } else {
+                transition = DockTransition(frame: full.dock, snapshot: dockSnapshot(frame: full.dock),
+                                            collapse: dockExpanded ? 0 : 1, reverseOpens: !expanded)
+                transition.panel.contentView = NSHostingView(rootView: DockSlideView(transition: transition, countdown: countdown) { [weak self] in
+                    guard let self, let requested = self.requestedDockExpansion else { return }
+                    self.animateEdge(expanded: !requested)
+                })
+                dockAnimation = transition
+                transition.panel.orderFrontRegardless()
+                window.orderOut(nil)
+                edgePanel?.orderOut(nil)
+            }
+            transition.reverseOpens = !expanded
+            let start = transition.collapse
+            let end: CGFloat = expanded ? 0 : 1
+            let duration = max(0.1, EdgeGeometry.animationDuration * abs(Double(end - start)))
             let started = ProcessInfo.processInfo.systemUptime
-            let ticker = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak proxy] tick in
+            let ticker = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak transition] tick in
                 MainActor.assumeIsolated {
-                    guard let self, let proxy, self.dockAnimationID == id else { tick.invalidate(); return }
+                    guard let self, let transition, self.dockAnimationID == id else { tick.invalidate(); return }
                     let elapsed = ProcessInfo.processInfo.systemUptime - started
-                    let progress = elapsed / EdgeGeometry.animationDuration
-                    proxy.setFrame(EdgeGeometry.interpolate(start, destination.dock, progress: progress), display: true)
+                    let progress = elapsed / duration
+                    transition.collapse = start + (end - start) * EdgeGeometry.eased(CGFloat(progress))
                     if progress >= 1 { self.finishDockAnimation(expanded: expanded) }
                 }
             }
@@ -1830,28 +2167,25 @@ struct CompactBoard: View {
         if !animate { finishDockAnimation(expanded: expanded) }
     }
 
-    private func makeDockTransitionPanel(start: CGRect) -> NSPanel {
-        let panel = NSPanel(contentRect: start, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isReleasedWhenClosed = false
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
-        panel.hasShadow = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
-        panel.backgroundColor = NSColor(red: 0.075, green: 0.09, blue: 0.11, alpha: 1)
-        panel.contentView = NSHostingView(rootView: EdgeTab(timer: countdown) { [weak self] in
-            guard let self, let expanded = self.requestedDockExpansion else { return }
-            self.animateEdge(expanded: !expanded)
-        }.ignoresSafeArea())
-        return panel
+    private func dockSnapshot(frame: CGRect) -> NSImage? {
+        if window.frame != frame { window.setFrame(frame, display: false) }
+        guard let view = window.contentView, !view.bounds.isEmpty else { return nil }
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let image = NSImage(size: view.bounds.size)
+        image.addRepresentation(bitmap)
+        return image
     }
 
     private func finishDockAnimation(expanded: Bool) {
         dockTicker?.invalidate()
         dockTicker = nil
-        dockAnimation?.orderOut(nil)
+        let animation = dockAnimation
         dockAnimation = nil
         requestedDockExpansion = nil
         applyEdge(expanded: expanded, neighbor: nil)
+        animation?.dismiss()
     }
 
     @objc func openEdgeFromTab() { animateEdge(expanded:true) }
@@ -1864,30 +2198,6 @@ struct CompactBoard: View {
         } else {
             showEdge(expanded: dockExpanded, fitNeighbor: false)
         }
-    }
-    @objc func toggleEdgeMode() {
-        if dockEnabled {
-            dockAnimationID = UUID()
-            dockTicker?.invalidate()
-            dockTicker = nil
-            dockAnimation?.orderOut(nil)
-            dockAnimation = nil
-            requestedDockExpansion = nil
-            layout.update { $0.edgeDockEnabled=false }
-            edgePanel?.orderOut(nil); window.isMovable=true
-            refreshEdgeManager();applyPin();showBoard()
-        } else {
-            layout.update { $0.edgeDockEnabled=true; if $0.automaticTiling==nil { $0.automaticTiling=false }; $0.edgeDockWidth=Double(window.frame.width) }
-            dockDisplay=(window.screen ?? NSScreen.main)?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-            showEdge(expanded:false,fitNeighbor:false);refreshEdgeManager()
-        }
-    }
-    @objc func toggleAutoTiling() {
-        guard dockEnabled else { return }
-        let enabled = layout.model.automaticTiling != true
-        layout.update { $0.automaticTiling = enabled }
-        refreshEdgeManager()
-        if enabled && !lastDockTrust { requestTilingPermission() }
     }
     @objc private func requestTilingPermission() {
         guard edgeManager?.openAccessibilitySettings() == true else { return }
@@ -1911,10 +2221,13 @@ struct CompactBoard: View {
         panel.title=restored ? "המשך טיוטה" : draft.isNew ? "הוספת משימה":"עריכת משימה"
         panel.appearance=NSAppearance(named:.darkAqua);panel.isReleasedWhenClosed=false;panel.hidesOnDeactivate=false
         panel.delegate = self
-        panel.contentView=NSHostingView(rootView:EditLinePopover(draft:draft,initialText:session.text,restored:restored,save:{ [weak self] text in
+        panel.contentView=NSHostingView(rootView:EditLinePopover(draft:draft,layout:layout,initialText:session.text,restored:restored,save:{ [weak self] text in
             guard let self else { return false }
             let saved=self.edits.saveDraft(draft,columnID:session.columnID,text:text,editID:session.id)
             if saved {
+                if let snapshot = self.store.snapshot {
+                    self.layout.placeNewTask(draft, in: self.edits.lists(snapshot.taskLists ?? [], revision: snapshot.revision))
+                }
                 self.drafts.finishSubmitted(session, journal: self.edits)
                 self.closeEditor(discard: true)
             }
@@ -1925,7 +2238,12 @@ struct CompactBoard: View {
             if let listID=draft.listID {
                 NotificationCenter.default.post(name:addTaskSibling,object:TaskAddRequest(listID:listID,afterID:draft.row.id))
             }
-        } : nil))
+        } : nil, deleteCleared: { [weak self] in
+            guard let self, self.edits.deleteClearedTask(draft, editID: session.id) else { return false }
+            self.drafts.finishSubmitted(session, journal: self.edits)
+            self.closeEditor(discard: true)
+            return true
+        }))
         let screen=window.screen ?? NSScreen.main!
         let visible=screen.visibleFrame
         let x=min(visible.maxX-panel.frame.width-8,max(visible.minX+8,window.frame.midX-panel.frame.width/2))
@@ -1969,12 +2287,11 @@ struct CompactBoard: View {
         fitScreen(visible,width:window.frame.width,x:visible.maxX-window.frame.width)
     }
     @objc func showBoard() { if dockEnabled { showEdge(expanded:true);return }; if window.isMiniaturized { window.deminiaturize(nil) }; window.makeKeyAndOrderFront(nil); if let editorWindow, editorWindow.isVisible { editorWindow.makeKeyAndOrderFront(nil) }; recordInteraction("show") }
-    @objc func toggleBoard() { if dockEnabled { animateEdge(expanded:!dockExpanded);return }; if window.isVisible { window.orderOut(nil) } else { showBoard() }; recordInteraction("toggle") }
+    @objc func toggleBoard() { if dockEnabled { animateEdge(expanded:!(requestedDockExpansion ?? dockExpanded));return }; if window.isVisible { window.orderOut(nil) } else { showBoard() }; recordInteraction("toggle") }
     @objc private func minimizeBoard() {
         if dockEnabled { collapseEdgeFromBoard() }
         else { window.performMiniaturize(nil) }
     }
-    @objc func resetLayout() { layout.reset(store.snapshot?.columns.map(\.id) ?? []); updateGeometry() }
     @objc func cycleSize() {
         let scale = window.frame.width/currentBaseWidth
         setScale(scale < 1.05 ? 1.3 : scale < 1.4 ? 0.88 : 1.0)
@@ -1988,43 +2305,142 @@ struct CompactBoard: View {
         }
     }
     func windowDidChangeScreen(_ notification:Notification) { updateGeometry() }
-    @objc func defaultSize() { setScale(1) }
-    @objc func smallSize() { setScale(0.88) }
-    @objc func largeSize() { setScale(1.55) }
     @objc func statusItemPressed(_ sender:Any?) {
         if NSApp.currentEvent?.type == .rightMouseUp { showSettings() }
         else { toggleBoard() }
     }
-    func settingsMenu() -> NSMenu {
-        let menu = NSMenu(title:"הגדרות הווידג׳ט")
-        func add(_ title:String,_ selector:Selector,_ state:NSControl.StateValue? = nil) {
-            let entry = NSMenuItem(title:title,action:selector,keyEquivalent:""); entry.target = self; if let state { entry.state = state }; menu.addItem(entry)
-        }
-        add(window.isVisible ? "כיווץ הלוח":"הצגת הלוח",#selector(toggleBoard))
-        add(dockEnabled ? "חזרה לחלון רגיל":"פס קבוע בימין",#selector(toggleEdgeMode),dockEnabled ? .on:.off)
-        if dockEnabled {
-            let automaticTiling = layout.model.automaticTiling == true
-            add("התאמת החלון הפעיל",#selector(toggleAutoTiling),automaticTiling ? .on:.off)
-            if automaticTiling && !lastDockTrust {
-                add("פתיחת הגדרות נגישות…",#selector(requestTilingPermission))
+    @objc private func toggleLoginItem() {
+        let service = SMAppService.mainApp
+        let before = service.status
+        do {
+            if before == .enabled || before == .requiresApproval {
+                try service.unregister()
+            } else {
+                try service.register()
             }
-        } else { add("הצמדה לימין",#selector(placeInCorner)) }
-        add("תמיד מעל החלונות",#selector(togglePin),layout.model.pinned ? .on:.off)
+        } catch {
+            loginItemStatus = service.status
+            if loginItemStatus == before {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Couldn’t change Launch at Startup"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+            }
+        }
+        loginItemStatus = service.status
+        recordInteraction("login-item")
+    }
+    @objc private func showLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+    @objc private func showWeatherSearch() {
+        if let panel = weatherSearchWindow, panel.isVisible {
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 375, height: 285),
+                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.title = "אזור מזג אוויר"
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.contentView = NSHostingView(rootView: WeatherPlaceSearch(current: layout.model.selectedWeatherPlace) { [weak self, weak panel] place in
+            if self?.layout.update({ $0.weatherPlace = place }) == true { panel?.close() }
+        } close: { [weak panel] in
+            panel?.close()
+        })
+        panel.center()
+        weatherSearchWindow = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+    @objc private func showSavedNews() {
+        if savedNewsWindow == nil {
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 390),
+                                styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            panel.title = "כתבות שמורות"
+            panel.appearance = NSAppearance(named: .darkAqua)
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.titlebarAppearsTransparent = true
+            panel.titlebarSeparatorStyle = .none
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.contentView = NSHostingView(rootView: SavedNewsPanel(saved: store.savedNews, layout: layout) { [weak panel] in
+                panel?.close()
+            })
+            panel.center()
+            savedNewsWindow = panel
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        savedNewsWindow?.makeKeyAndOrderFront(nil)
+    }
+    func settingsMenu() -> NSMenu {
+        let menu = NSMenu(title: "Settings")
+        menu.autoenablesItems = false
+        func add(_ title: String, _ selector: Selector, _ state: NSControl.StateValue = .off) {
+            let entry = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+            entry.target = self
+            entry.state = state
+            menu.addItem(entry)
+        }
+        add("Saved Articles", #selector(showSavedNews))
+        if let appUpdates {
+            menu.addItem(appUpdates.menuItem())
+        } else {
+            let update = NSMenuItem(title: "Update", action: nil, keyEquivalent: "")
+            update.isEnabled = false
+            menu.addItem(update)
+        }
+        add("Weather Location…", #selector(showWeatherSearch))
+        if !previewMode {
+            loginItemStatus = SMAppService.mainApp.status
+            let state: NSControl.StateValue
+            switch loginItemStatus {
+            case .enabled: state = .on
+            case .requiresApproval: state = .mixed
+            default: state = .off
+            }
+            add("Launch at Startup", #selector(toggleLoginItem), state)
+            if loginItemStatus == .requiresApproval {
+                add("Open Login Items Settings…", #selector(showLoginItemsSettings))
+            }
+        }
+        if dockEnabled && layout.model.automaticTiling == true && !lastDockTrust {
+            add("Open Accessibility Settings…", #selector(requestTilingPermission))
+        }
+        add("Always on Top", #selector(togglePin), layout.model.pinned ? .on : .off)
         menu.addItem(.separator())
         let density = layout.model.density ?? .compact
-        add("צפיפות קומפקטית",#selector(compactDensity),density == .compact ? .on:.off)
-        add("צפיפות מרווחת",#selector(spaciousDensity),density == .spacious ? .on:.off)
+        add("Compact Density", #selector(compactDensity), density == .compact ? .on : .off)
+        add("Spacious Density", #selector(spaciousDensity), density == .spacious ? .on : .off)
         menu.addItem(.separator())
-        add("גודל קטן",#selector(smallSize));add("גודל רגיל",#selector(defaultSize));add("גודל גדול",#selector(largeSize))
-        menu.addItem(.separator());add("איפוס סדר וקיבוץ",#selector(resetLayout))
-        menu.addItem(.separator()); menu.addItem(NSMenuItem(title:"סגירת \(appDisplayName)",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"))
+        let textSizeItem = NSMenuItem(title: "Text Size", action: nil, keyEquivalent: "")
+        let textSizeMenu = NSMenu(title: textSizeItem.title)
+        for size in BoardTextSize.allCases {
+            let option = NSMenuItem(title: "\(size.title) · \(size.rawValue) pt", action: #selector(setBoardTextSize(_:)), keyEquivalent: "")
+            option.tag = size.rawValue
+            option.target = self
+            option.state = layout.model.boardTextSize == size ? .on : .off
+            textSizeMenu.addItem(option)
+        }
+        textSizeItem.submenu = textSizeMenu
+        menu.addItem(textSizeItem)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit \(appDisplayName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         return menu
     }
     func showFooterSettings() {
-        guard let view=window?.contentView else { return }
         recordInteraction("footer-settings")
-        let point=view.convert(window.mouseLocationOutsideOfEventStream,from:nil)
-        settingsMenu().popUp(positioning:nil,at:point,in:view)
+        showFooterMenu(settingsMenu())
+    }
+    func showFooterSavingStatus() {
+        if let menu = savingStatusMenu() { showFooterMenu(menu) }
+    }
+    private func showFooterMenu(_ menu: NSMenu) {
+        guard let view = window?.contentView else { return }
+        let point = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        menu.popUp(positioning: nil, at: point, in: view)
     }
     func showSettings() {
         recordInteraction("right-click-settings")
@@ -2037,7 +2453,12 @@ struct CompactBoard: View {
         verified["version"]=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? ""
         verified["build"]=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? ""
         verified["nativeWindow"] = window.styleMask.contains(.miniaturizable) && !(window is NSPanel)
+        verified["windowButtonsHidden"] = windowButtons.allSatisfy { window.standardWindowButton($0)?.isHidden != false }
+        verified["translucentWindow"] = !window.isOpaque
+        verified["textPointSize"] = layout.model.boardTextSize.rawValue
         verified["windowLevel"] = window.level.rawValue
+        verified["loginItemEnabled"] = loginItemStatus == .enabled
+        verified["loginItemNeedsApproval"] = loginItemStatus == .requiresApproval
         verified["edgeDockEnabled"] = dockEnabled
         verified["dockExpanded"] = dockExpanded
         verified["stripVisible"] = edgePanel?.isVisible ?? false
@@ -2113,7 +2534,12 @@ struct CompactBoard: View {
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { [weak self] in
             guard let self else { return }
             self.showBoard(); assert(self.window.isVisible); self.toggleBoard(); assert(!self.window.isVisible); self.toggleBoard(); assert(self.window.isVisible)
-            assert(self.settingsMenu().items.contains(where: { $0.title == "תמיד מעל החלונות" }))
+            let menuItems = self.settingsMenu().items.filter { !$0.isSeparatorItem }
+            precondition(menuItems.map(\.title) == ["Saved Articles", "Update", "Weather Location…", "Always on Top",
+                                                     "Compact Density", "Spacious Density", "Text Size", "Quit Batsad"])
+            precondition(menuItems.first(where: { $0.title == "Update" })?.submenu == nil)
+            precondition(menuItems.first(where: { $0.title == "Text Size" })?.submenu?.items.map(\.title) ==
+                         ["Small · 12 pt", "Regular · 14 pt", "Large · 16 pt", "Extra Large · 18 pt"])
             let initial = self.layout.model.pinned; self.togglePin(); assert(self.layout.model.pinned != initial); self.togglePin()
             for scale:CGFloat in [0.88,1,1.55] { self.setScale(scale); assert(abs(self.window.frame.width-self.currentBaseWidth*scale)<2); assert(abs(self.window.frame.height-boardBaseHeight*scale)<2) }
             let disk = try! Data(contentsOf:self.layout.url); let restored = try! JSONDecoder().decode(BoardLayout.self,from:disk); assert(restored == self.layout.model)
@@ -2123,24 +2549,44 @@ struct CompactBoard: View {
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool) -> Bool { showBoard(); return true }
 }
-if CommandLine.arguments.contains("--interaction-tests") {
+if CommandLine.arguments.dropFirst().first == "--apply-batsad-update" {
+    let args = CommandLine.arguments
+    guard args.count == 5, let parent = Int32(args[2]), parent > 1 else { exit(2) }
+    Task { @MainActor in
+        await AppUpdateInstaller.run(parent: parent, packageURL: URL(fileURLWithPath: args[3]), identity: args[4],
+                                     directory: root.appendingPathComponent("Updates", isDirectory: true))
+        exit(0)
+    }
+    RunLoop.main.run()
+} else if CommandLine.arguments.contains("--interaction-tests") {
     MainActor.assumeIsolated { do { try runInteractionTests() } catch { fputs("FAIL \(error)\n", stderr); exit(1) } }
 } else if CommandLine.arguments.contains("--asset-tests") {
     MainActor.assumeIsolated { do { try runNotionAssetTests() } catch { fputs("FAIL \(error)\n",stderr); exit(1) } }
-} else if CommandLine.arguments.contains("--handoff-tests") {
-    do { try runTaskHandoffTests() } catch { fputs("FAIL \(error)\n",stderr);exit(1) }
 } else if CommandLine.arguments.contains("--countdown-tests") {
     MainActor.assumeIsolated { runCountdownTests() }
 } else if CommandLine.arguments.contains("--dock-tests") {
     runDockTests()
 } else if CommandLine.arguments.contains("--news-tests") {
     runNewsTests()
+} else if CommandLine.arguments.contains("--saved-news-tests") {
+    do { try runSavedNewsTests() }
+    catch { fputs("FAIL \(error)\n", stderr); exit(1) }
 } else if CommandLine.arguments.contains("--edit-tests") {
     MainActor.assumeIsolated { do { try runEditTests() } catch { fputs("FAIL \(error)\n",stderr); exit(1) } }
 } else if CommandLine.arguments.contains("--task-preferences-tests") {
     MainActor.assumeIsolated { do { try runSharedPreferenceTests() } catch { fputs("FAIL \(error)\n",stderr);exit(1) } }
 } else if CommandLine.arguments.contains("--layout-tests") {
     do { try runLayoutTests() } catch { fputs("FAIL \(error)\n",stderr); exit(1) }
+} else if let option = CommandLine.arguments.firstIndex(of: "--install-test") {
+    guard CommandLine.arguments.indices.contains(option + 1) else {
+        fputs("Usage: dot-progress --install-test /path/to/synthetic-status.json\n", stderr)
+        exit(2)
+    }
+    let sample = URL(fileURLWithPath: CommandLine.arguments[option + 1])
+    MainActor.assumeIsolated {
+        do { try runCleanInstallTest(sample: sample) }
+        catch { fputs("FAIL \(error)\n", stderr); exit(1) }
+    }
 } else if CommandLine.arguments.contains("--self-test") {
     do { let data = try Data(contentsOf:statusURL); let snapshot = try decodeSnapshot(data); print("PASS schema=\(snapshot.schemaVersion) revision=\(snapshot.revision) columns=\(snapshot.columns.count)") }
     catch { fputs("FAIL \(error)\n",stderr); exit(1) }

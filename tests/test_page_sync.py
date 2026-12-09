@@ -76,6 +76,52 @@ class PageSyncTests(unittest.TestCase):
         self.commit(plan)
         self.assertEqual(self.snapshot()['taskLists'][0]['items'][0]['text'],e['text'])
         self.assertEqual(self.snapshot()['taskLists'][0]['items'][0]['id'],e['rowID'])
+    def test_add_list_and_task_preserves_existing_cells_and_ids(self):
+        before=self.snapshot()['taskLists']
+        list_id=str(uuid.uuid4())
+        category=self.edit('add',target='pageList',listID=list_id,text='Tech & AI | demos')
+        row=self.edit('add',listID=list_id,text='New list task')
+        with self.assertRaisesRegex(ValueError,'predecessors'):
+            self.prepare(row)
+        result=self.prepare(category,row)
+        self.assertEqual([r['status'] for r in result['results']],['applied','applied'])
+        self.assertEqual(result['taskLists'][:4],before)
+        raw=result['operation']['markdown']
+        self.assertTrue(all(new.startswith(previous) for new,previous in zip(raw.splitlines(),MARKDOWN.splitlines())))
+        self.commit(result)
+        self.assertEqual(self.snapshot()['taskLists'][-1],{
+            'id':list_id,'title':'Tech & AI | demos',
+            'items':[{'id':row['rowID'],'text':'New list task','checkable':True,'completed':False}]
+        })
+        _,desired=notion_sync.verified_tasks(self.root,self.readback(raw))
+        self.assertEqual(desired[row['rowID']][notion_sync.LIST],'Tech & AI | demos')
+
+    def test_delete_empty_list_preserves_other_cells_even_if_list_is_first(self):
+        title,separator,body=MARKDOWN.splitlines()
+        with_empty='| New list '+title+'\n| - '+separator+'\n| <p></p> '+body
+        read=self.readback(with_empty)
+        self.run_import(read)
+        original=self.snapshot()['taskLists']
+        e=self.edit('delete',list_index=1,target='pageList',listID=original[0]['id'],baseText='New list',text='New list',
+                    basePageHash=s.digest(with_empty))
+        result=self.prepare(e,read=read)
+        self.assertEqual(result['operation']['markdown'],MARKDOWN)
+        self.assertEqual(result['taskLists'],original[1:])
+        self.commit(result)
+        self.assertEqual(self.snapshot()['taskLists'],original[1:])
+
+    def test_delete_list_keeps_tasks_and_non_task_content(self):
+        e=self.edit('delete',target='pageList',baseText='משרד',text='משרד')
+        result=s.plan(self.source,s.parse_table(MARKDOWN),[e])
+        self.assertEqual(result['intendedMarkdown'],MARKDOWN)
+        self.assertEqual(result['results'][0]['status'],'conflict')
+        raw='| Plain note | Empty |\n| - | - |\n| <p>Keep this note</p> | |'
+        model=s.parse_table(raw)
+        e.update(listID=model['lists'][0]['id'],baseText='Plain note',text='Plain note',basePageHash=s.digest(raw))
+        source=dict(self.source,markdown=raw,hash=s.digest(raw))
+        result=s.plan(source,model,[e])
+        self.assertEqual(result['intendedMarkdown'],raw)
+        self.assertEqual(result['results'][0]['status'],'conflict')
     def test_nested_add_keeps_parent_siblings_and_existing_branch_ids(self):
         before=self.snapshot()['taskLists']
         parent=before[1]['items'][0]
@@ -107,6 +153,19 @@ class PageSyncTests(unittest.TestCase):
         result=self.prepare(task)
         self.assertIsNone(result['operation'])
         self.assertEqual(result['results'][0]['status'],'conflict')
+
+    def test_add_before_preserves_first_position_at_both_depths(self):
+        before=self.snapshot()['taskLists']
+        root=self.edit('add',beforeID=before[0]['items'][0]['id'],text='First visible task')
+        parent, child=before[1]['items'][:2]
+        nested=self.edit('add',list_index=1,parentID=parent['id'],beforeID=child['id'],text='First visible child')
+        result=self.prepare(root,nested)
+        self.assertEqual([r['status'] for r in result['results']],['applied','applied'])
+        self.commit(result)
+        after=self.snapshot()['taskLists']
+        self.assertEqual([r['id'] for r in after[0]['items'][:2]],[root['rowID'],before[0]['items'][0]['id']])
+        self.assertEqual([r['id'] for r in after[1]['items'][:3]],[parent['id'],nested['rowID'],child['id']])
+        self.assertEqual(after[1]['items'][1]['parentID'],parent['id'])
 
     def test_insert_root_and_nested_siblings_after_complete_branches(self):
         before=self.snapshot()['taskLists'][1]['items']
@@ -344,6 +403,32 @@ class PageSyncTests(unittest.TestCase):
         result=self.prepare(e,read=self.readback(raw))
         self.assertIsNone(result['operation'])
         self.assertIn('subtasks',result['results'][0]['note'])
+
+    def test_clear_parent_title_promotes_children_and_undo_restores_branch(self):
+        raw=self.source['markdown'].replace('<li><p>Demo project','<li data-checked="false"><p>Demo project',1)
+        raw=raw.replace('<p>Demo child A</p></li>',
+                        '<p>Demo child A</p>'+items('Grandchild kept in its branch')+'</li>',1)
+        read=self.readback(raw)
+        self.run_import(read)
+        original=self.snapshot()['taskLists']
+        parent=original[1]['items'][0]
+        children=[r['id'] for r in original[1]['items'] if r.get('parentID')==parent['id']]
+        deletion=self.edit('delete',list_index=1,text=parent['text'],baseCompleted=False,basePageHash=s.digest(raw),
+                           promotedChildIDs=children)
+        result=self.prepare(deletion,read=read)
+        self.assertEqual(result['results'][0]['status'],'applied')
+        self.commit(result)
+        remaining=self.snapshot()['taskLists'][1]['items']
+        self.assertEqual([r['id'] for r in remaining],[r['id'] for r in original[1]['items'][1:]])
+        self.assertEqual([r['id'] for r in remaining if r['id'] in children and 'parentID' not in r],children)
+        self.assertEqual(remaining[1]['parentID'],children[0])
+        undo=self.undo_delete(deletion)
+        undo['promotedChildIDs']=children
+        publish.atomic_json(self.root/'local-edit-outbox.json',self.outbox)
+        restored=self.prepare(undo,read=self.readback(result['operation']['markdown']))
+        self.assertEqual(restored['operation']['markdown'],raw)
+        self.commit(restored)
+        self.assertEqual(self.snapshot()['taskLists'],original)
 
     def test_rename_and_checkbox(self):
         a=self.edit('rename'); b=self.edit('setCompleted')
